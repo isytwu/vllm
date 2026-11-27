@@ -21,6 +21,12 @@ class UMBPSchedulerHandle(Protocol):
     def touch(self, keys: Sequence[str]) -> None:
         """Best-effort recency hints for objects reused without a pool read."""
 
+    def lease(self, keys: Sequence[str], ttl_ms: int) -> Sequence[bool | None]:
+        """Keep the keys a load is about to read from eviction for `ttl_ms`.
+
+        Answers as `lookup` does, at the time of the lease.
+        """
+
     def lookup(self, keys: Sequence[str]) -> Sequence[bool | None]:
         """Return one answer per key.
 
