@@ -265,13 +265,14 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
             return [None] * len(keys)
         return result
 
-    def touch(self, keys: Sequence[str]) -> None:
+    def touch(self, keys: Sequence[str]) -> int | None:
         if not keys or not callable(getattr(self._client, "batch_touch", None)):
-            return
+            return None
         try:
-            self._call("batch_touch", list(keys))
+            return int(self._call("batch_touch", list(keys)))
         except Exception as exc:
             self._log_failure("touch", exc)
+            return None
 
     def clear(self) -> bool:
         try:

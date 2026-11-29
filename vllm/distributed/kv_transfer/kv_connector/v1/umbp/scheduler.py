@@ -309,6 +309,9 @@ class UMBPStoreConnectorScheduler:
             self.load_async = True
         self.enable_lookup = bool(extra.get("enable_lookup", True))
         self.lookup_async = bool(extra.get("lookup_async", False))
+        # calls, keys, seconds, shrunk hits, lost objects
+        self._touch_stats = [0, 0, 0.0, 0, 0]
+        self._touch_stats_logged = 0.0
         self.save_decode_cache = bool(extra.get("save_decode_cache", False))
         # A kv_consumer only restores from the pool, as with other store
         # connectors; it never offloads its own KV.
@@ -652,6 +655,10 @@ class UMBPStoreConnectorScheduler:
             return 0, False
         self._record_lookup_hints(context, hits)
         need_to_load, block_hashes_by_group = self._reduce_lookup_hits(context, hits)
+        if need_to_load > 0:
+            need_to_load, block_hashes_by_group = self._touch_external_hits(
+                context, hits, need_to_load, block_hashes_by_group
+            )
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
                 "UMBP lookup result request=%s keys=%s rank_hits=%s load_tokens=%d",
@@ -743,6 +750,138 @@ class UMBPStoreConnectorScheduler:
             logical_objects_by_group,
             logical_hits_by_group,
         )
+
+    def _touch_external_hits(
+        self,
+        context: _LookupContext,
+        hits: list[bool],
+        need_to_load: int,
+        block_hashes_by_group: tuple[tuple[bytes | None, ...], ...],
+    ) -> tuple[int, tuple[tuple[bytes | None, ...], ...]]:
+        """Touch exactly what the hit loads, shrinking it past lost objects.
+
+        A lookup asks about far more than a load reads and changes nothing, so
+        the objects to read are touched here, once the hit is matched, to keep
+        them ahead of eviction until the load. A count short of the keys touched
+        means some are gone: a lookup says which, they count as misses and the
+        hit is reduced again. A hit that cannot be confirmed loads nothing.
+        """
+        assert self.codec is not None
+        touch = getattr(self.runtime, "touch", None)
+        if touch is None:
+            return need_to_load, block_hashes_by_group
+        hits = list(hits)
+        for _ in range(3):
+            objects = self._load_objects(
+                context.hashes,
+                context.local_tokens,
+                context.local_tokens + need_to_load,
+                block_hashes_by_group,
+            )
+            if not objects:
+                return need_to_load, block_hashes_by_group
+            rank_keys = [
+                _rank_keys(self.codec, self.topology, block_hash, group_id)
+                for _, group_id, _, block_hash in objects
+            ]
+            started = time.monotonic()
+            try:
+                touched = touch([key for keys in rank_keys for key in keys])
+                self._touch_stats[0] += 1
+                self._touch_stats[1] += sum(len(keys) for keys in rank_keys)
+                self._touch_stats[2] += time.monotonic() - started
+                if touched is not None and touched >= sum(len(k) for k in rank_keys):
+                    self._maybe_log_touch_stats()
+                    return need_to_load, block_hashes_by_group
+                held = self._lookup_all_ranks(rank_keys)
+            except Exception as exc:
+                logger.debug("UMBP touch failed: %s", exc)
+                return 0, ()
+            lost: set[tuple[int, bytes]] = set()
+            offset = 0
+            for (_, group_id, _, block_hash), keys in zip(
+                objects, rank_keys, strict=True
+            ):
+                # An unavailable rank cannot serve the load either.
+                if not all(held[offset : offset + len(keys)]):
+                    lost.add((group_id, block_hash))
+                offset += len(keys)
+            self._maybe_log_touch_stats()
+            if not lost:
+                return need_to_load, block_hashes_by_group
+            self._touch_stats[3] += 1
+            self._touch_stats[4] += len(lost)
+            offset = 0
+            for group_id, group_objects in context.objects.items():
+                for block_hash, keys in group_objects:
+                    if (group_id, block_hash) in lost:
+                        hits[offset : offset + len(keys)] = [False] * len(keys)
+                    offset += len(keys)
+            need_to_load, block_hashes_by_group = self._reduce_lookup_hits(
+                context, hits
+            )
+            if need_to_load <= 0:
+                return 0, ()
+        return 0, ()
+
+    def _maybe_log_touch_stats(self) -> None:
+        now = time.monotonic()
+        if now - self._touch_stats_logged < 60:
+            return
+        self._touch_stats_logged = now
+        calls, keys, seconds, shrunk, lost = self._touch_stats
+        logger.info(
+            "UMBP touch stats: calls=%d keys=%d mean_ms=%.3f shrunk_hits=%d "
+            "lost_objects=%d",
+            calls,
+            keys,
+            1000 * seconds / max(1, calls),
+            shrunk,
+            lost,
+        )
+
+    def _load_objects(
+        self,
+        block_hashes: Sequence[bytes],
+        local_tokens: int,
+        end_tokens: int,
+        block_hashes_by_group: tuple[tuple[bytes | None, ...], ...],
+    ) -> list[tuple[int, int, int, bytes]]:
+        """(group index, group id, block index, hash) of every object a load reads.
+
+        Mirrors _load_plans_for_external_tokens.
+        """
+        group_ids = self.kv_cache_config.prefix_cacheable_group_ids
+        objects: list[tuple[int, int, int, bytes]] = []
+        if block_hashes_by_group:
+            for group_index, group_id in enumerate(group_ids):
+                start_block = local_tokens // self.group_block_sizes[group_id]
+                for block_index, block_hash in enumerate(
+                    block_hashes_by_group[group_index]
+                ):
+                    if block_index >= start_block and block_hash is not None:
+                        objects.append((group_index, group_id, block_index, block_hash))
+            return objects
+        for group_index, group_id in enumerate(group_ids):
+            group_block_size = self.group_block_sizes[group_id]
+            for block_index in range(
+                local_tokens // group_block_size, end_tokens // group_block_size
+            ):
+                token_end = (block_index + 1) * group_block_size
+                objects.append(
+                    (
+                        group_index,
+                        group_id,
+                        block_index,
+                        self._object_hash_at_token_end(block_hashes, token_end),
+                    )
+                )
+        if end_tokens % self.block_size and self.enable_partial_hash_hits:
+            block_hash = block_hashes[end_tokens // self.hash_block_size - 1]
+            for group_index, group_id in enumerate(group_ids):
+                block_index = end_tokens // self.group_block_sizes[group_id]
+                objects.append((group_index, group_id, block_index, block_hash))
+        return objects
 
     def _build_lookup_context(
         self, request: Request, local_tokens: int, hashes: tuple[bytes, ...]

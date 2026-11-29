@@ -270,7 +270,7 @@ class _MoriSchedulerHandle(UMBPSchedulerHandle):
                 continue
         return self._lookup_result(keys, result, unavailable)
 
-    def touch(self, keys: Sequence[str]) -> None:
+    def touch(self, keys: Sequence[str]) -> int | None:
         by_path: dict[str, list[str]] = {}
         for key in keys:
             rank = _rank_namespace_from_key_prefix(key.rpartition(":")[0] + ":")
@@ -279,11 +279,14 @@ class _MoriSchedulerHandle(UMBPSchedulerHandle):
             )
             for path in paths:
                 by_path.setdefault(path, []).append(key)
+        touched = 0
         for path, batch in by_path.items():
             try:
-                self._request(path, {"op": "touch", "keys": batch})
-            except (OSError, ValueError):
+                touched += int(self._request(path, {"op": "touch", "keys": batch}))
+            except (OSError, ValueError, TypeError):
                 logger.debug("UMBP recency hint unavailable at %s", path)
+                return None
+        return touched
 
     def _lookup_result(
         self,

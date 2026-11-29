@@ -18,8 +18,13 @@ from ..data import (
 
 
 class UMBPSchedulerHandle(Protocol):
-    def touch(self, keys: Sequence[str]) -> None:
-        """Best-effort recency hints for objects reused without a pool read."""
+    def touch(self, keys: Sequence[str]) -> int | None:
+        """Count stored objects as just used, without reading them.
+
+        Returns how many of the keys the pool held and touched, or None when it
+        cannot say. Fewer than asked means some are gone, or the pool keeps no
+        order to move them in.
+        """
 
     def lookup(self, keys: Sequence[str]) -> Sequence[bool | None]:
         """Return one answer per key.
