@@ -324,6 +324,49 @@ def test_loaded_groups_follow_the_connector_serving_the_request(mc, chosen):
     mc._connectors[1 - chosen].get_loaded_kv_cache_group_ids.assert_not_called()
 
 
+def _two_mock_children(prefer_longest_hit: bool | None) -> MultiConnector:
+    child = {
+        "kv_connector": "MockConnector",
+        "kv_role": "kv_both",
+        "kv_connector_module_path": "tests.v1.kv_connector.unit.test_multi_connector",
+    }
+    extra: dict[str, Any] = {"connectors": [child, child]}
+    if prefer_longest_hit is not None:
+        extra["prefer_longest_hit"] = prefer_longest_hit
+    return MultiConnector(
+        vllm_config=create_vllm_config(
+            kv_connector="MultiConnector", kv_connector_extra_config=extra
+        ),
+        role=KVConnectorRole.WORKER,
+        kv_cache_config=KVCacheConfig(
+            num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("prefer_longest_hit", "hits", "chosen"),
+    [
+        (None, (16, 48), 0),
+        (False, (16, 48), 0),
+        (True, (16, 48), 1),
+        (True, (48, 16), 0),
+        (True, (32, 32), 0),
+        (True, (0, 16), 1),
+    ],
+)
+def test_prefer_longest_hit_loads_from_the_longest_child(
+    prefer_longest_hit, hits, chosen
+):
+    mc = _two_mock_children(prefer_longest_hit)
+    request = MagicMock(request_id="request")
+    for connector, hit in zip(mc._connectors, hits):
+        connector.get_num_new_matched_tokens.return_value = (hit, False)
+
+    assert mc.get_num_new_matched_tokens(request, 0) == (hits[chosen], False)
+    assert mc._requests_to_connector[request.request_id] == chosen
+
+
 def test_multi_connector_mem_pool_context_none(mc: MultiConnector):
     assert mc.get_mem_pool_context() is None
 

@@ -208,6 +208,13 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # A mapping from request id to the index of the connector chosen to
         # load the request from (if any).
         self._requests_to_connector: dict[str, int] = {}
+        # Load each request from the child with the longest hit instead of the
+        # first child with any hit; ties keep the earlier child.
+        self._prefer_longest_hit = bool(
+            vllm_config.kv_transfer_config.kv_connector_extra_config.get(
+                "prefer_longest_hit", False
+            )
+        )
 
         # Keeps track of *additional* remaining async saves (beyond 1) to be
         # finished per request. Not needed for async loads since we only allow
@@ -530,8 +537,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             if toks is None:
                 return (None, False)
             # The first connector that has new matched tokens will be assigned
-            # to this request.
-            if to_return[0] == 0 and toks > 0:
+            # to this request (with prefer_longest_hit, the one with the most).
+            if toks > to_return[0] and (to_return[0] == 0 or self._prefer_longest_hit):
                 self._requests_to_connector[request.request_id] = i
                 to_return = (toks, load_async)
         return to_return
