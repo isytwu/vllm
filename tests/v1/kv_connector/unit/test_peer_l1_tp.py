@@ -127,6 +127,7 @@ def test_rdma_session_opens_the_owner_registration_of_its_tp_rank():
         assert opened[-1] == expected
 
 
+@pytest.mark.parametrize("scheduler_resources", [{"mtp": True}], indirect=True)
 def test_tp_ranks_release_grant_and_quarantine_after_every_rank_drains(
     async_scheduler,
 ):
