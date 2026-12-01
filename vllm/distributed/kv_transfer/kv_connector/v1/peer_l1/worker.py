@@ -17,7 +17,7 @@ import torch.distributed as dist
 
 from vllm import _custom_ops as ops
 from vllm.config import VllmConfig
-from vllm.distributed import get_dp_group
+from vllm.distributed import get_dp_group, get_tensor_model_parallel_rank
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
@@ -155,6 +155,31 @@ def exchange_handshake(
     if len(secret) != 32 or any(value and value != secret for _, value in entries):
         raise ValueError("Peer L1 credentials differ across DP ranks")
     return PeerHandshake(members, secret)
+
+
+def merge_tp_handshakes(handshakes: list[PeerHandshake]) -> PeerHandshake:
+    """Describe a TP>1 engine by TP rank 0's member plus every rank's registration.
+
+    Each TP rank registers its own KV shard; the rows, geometry and owner
+    service (on the scheduler) are shared, so only the advertisements differ.
+    """
+    base = handshakes[0]
+    if any(len(h.members) != 1 for h in handshakes):
+        raise ValueError("Peer L1 with TP>1 supports a single DP rank")
+    local = base.members[0]
+    for handshake in handshakes[1:]:
+        member = handshake.members[0]
+        if handshake.credential != base.credential or (
+            member.compatibility,
+            member.num_blocks,
+            member.segments,
+            member.rdma_transport,
+        ) != (local.compatibility, local.num_blocks, local.segments, local.rdma_transport):
+            raise ValueError("Peer L1 TP ranks differ in KV geometry or credentials")
+        if not member.rdma:
+            raise ValueError("Peer L1 with TP>1 requires an RDMA registration per rank")
+    member = replace(local, tp_rdma=tuple(h.members[0].rdma for h in handshakes))
+    return PeerHandshake([member], base.credential)
 
 
 class CompletionWatermark:
@@ -308,9 +333,13 @@ class PeerWorker:
         ):
             raise ValueError("Cross-instance xxhash requires a shared PYTHONHASHSEED")
         self.rank = config.parallel_config.data_parallel_rank
+        self.tp_size = config.parallel_config.tensor_parallel_size
+        self.tp_rank = get_tensor_model_parallel_rank() if self.tp_size > 1 else 0
         self.cleanup: CleanupQueue | None = None
         self._stats = PeerL1Stats()
-        self._receives = AsyncReceives(self._release, self._stats, self._retire)
+        self._receives = AsyncReceives(
+            self._release, self._stats, self._retire, defer_release=self.tp_size > 1
+        )
         self._rdma: RdmaReadMover | None = None
         self._async_jobs: tuple[CopyJob, ...] = ()
         self._completed_step = 0
@@ -356,6 +385,7 @@ class PeerWorker:
                 self.cache.num_blocks,
                 local.segments,
                 self._stats,
+                tp_rank=self.tp_rank,
             )
         handles = {
             rank: self._storage._share_cuda_()
@@ -480,6 +510,9 @@ class PeerWorker:
         meta = self._receives.metadata(self._completed_step)
         if (
             watermark is not None
+            # The scheduler takes the minimum watermark over the ranks reporting
+            # in a step, so with TP>1 every rank reports every step.
+            or self.tp_size > 1
             or meta.quarantined
             or meta.drained
             or meta.failed_peers
