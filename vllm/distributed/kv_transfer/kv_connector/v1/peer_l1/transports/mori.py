@@ -62,7 +62,7 @@ class MoRITransport(PeerReadTransport):
     """Register worker KV memory at startup and open MoRI sessions on its I/O thread."""
 
     name = "mori"
-    max_ranges_per_post = 64
+    max_ranges_per_post = 256
     max_range_bytes = 16 << 20
 
     @classmethod

@@ -315,3 +315,77 @@ def test_close_retains_published_storage_and_unknown_batches(receive, monkeypatc
     )
     empty.close()
     assert empty in rdma._PROCESS_LIFETIME and empty.storage is storage
+
+
+def test_receive_merges_adjacent_rows_of_each_layer():
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import PeerMemory
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import Grant
+
+    # Two layers whose pages tile their regions; rows 3-5 land on 7-9 and row 9 on 20.
+    remote_segments = (((0, 100, 100), (10000, 50, 50)),)
+    local_segments = (((0, 100, 100), (20000, 50, 50)),)
+    remote = PeerMemory(0, "tcp://127.0.0.1:1", 1, "h", 0, "g", 64, remote_segments, {})
+    session = rdma.RdmaReadSession(
+        None,
+        64,
+        local_segments,
+        remote,
+        b"c" * 32,
+        max_ranges_per_post=8,
+        max_range_bytes=250,
+    )
+    grant = Grant("tcp://127.0.0.1:1", 1, 1, 1, (), 0.0, 30.0)
+    blocks = ((0, 3, 7), (0, 4, 8), (0, 5, 9), (0, 9, 20))
+    read = async_load.AsyncRead(CopyJob("peer", grant, blocks, "req", remote), 15.0, 1.0)
+    assert session._segments(read) == [
+        (700, 300, 250),
+        (950, 550, 50),
+        (2000, 900, 100),
+        (20350, 10150, 150),
+        (21000, 10450, 50),
+    ]
+
+
+@pytest.mark.parametrize("receive", ["fake"], indirect=True)
+def test_receive_keeps_several_posts_in_flight(receive):
+    _, member, credential, receives, first, _ = receive
+
+    class Pipelined:
+        def __init__(self):
+            self.batches: list[Batch] = []
+
+        def prepare(self, ranges):
+            return Batch()
+
+        def post(self, batch):
+            self.batches.append(batch)
+
+    provider = Pipelined()
+    session = rdma.RdmaReadSession(
+        provider,
+        128,
+        member.segments,
+        member,
+        credential,
+        max_ranges_per_post=1,
+        max_range_bytes=1,
+    )
+    # Every other row, so no two pages merge and each range is its own post.
+    blocks = tuple((0, source, source + 1) for source in range(1, 41, 2))
+    grant = replace(first.job.grant, sequence=first.job.grant.sequence + 1)
+    read = receives.add(CopyJob("source", grant, blocks, "many", member), 1)
+    thread = threading.Thread(
+        target=session.run, args=(read, lambda: True, threading.Event())
+    )
+    thread.start()
+    wait_until(lambda: len(provider.batches) == rdma.MAX_POSTS_IN_FLIGHT)
+    thread.join(timeout=0.2)
+    assert len(provider.batches) == rdma.MAX_POSTS_IN_FLIGHT
+    while thread.is_alive():
+        for batch in list(provider.batches):
+            batch.result = ReadState.SUCCEEDED
+            batch.drained.set()
+        thread.join(timeout=0.01)
+    assert len(provider.batches) == len(blocks)
+    output = receives.poll()
+    assert "many" in output.finished_recving and "many" not in output.failed_recving

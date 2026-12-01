@@ -23,6 +23,10 @@ from .transport import ReadBatch, ReadState, RemoteSession, get_transport
 logger = init_logger(__name__)
 # Remote readers and unquiesced batches may outlive connector shutdown.
 _PROCESS_LIFETIME: list[object] = []
+# A receive keeps several posts in flight and polls them at this interval;
+# waiting for each post in turn caps a large receive at one post per poll.
+MAX_POSTS_IN_FLIGHT = 8
+POLL_S = 1e-4
 
 
 class RdmaReadSession:
@@ -50,7 +54,7 @@ class RdmaReadSession:
         self.max_range_bytes = max_range_bytes
 
     def _segments(self, read: AsyncRead) -> list[tuple[int, int, int]]:
-        segments: list[tuple[int, int, int]] = []
+        pages: list[tuple[int, int, int]] = []
         for group, source, target in read.job.blocks:
             if not (
                 0 < source < self.remote.num_blocks and 0 < target < self.local_rows
@@ -63,28 +67,51 @@ class RdmaReadSession:
                 local_offset, local_stride, local_size = dst
                 if size != local_size:
                     raise ValueError("RDMA peer pages differ")
-                copied = 0
-                while copied < size:
-                    width = min(size - copied, self.max_range_bytes)
-                    entry = (
-                        local_offset + target * local_stride + copied,
-                        offset + source * stride + copied,
-                        width,
-                    )
-                    if (
-                        segments
-                        and segments[-1][2] + width <= self.max_range_bytes
-                        and segments[-1][0] + segments[-1][2] == entry[0]
-                        and segments[-1][1] + segments[-1][2] == entry[1]
-                    ):
-                        local, remote, previous = segments.pop()
-                        segments.append((local, remote, previous + width))
-                    else:
-                        segments.append(entry)
-                    copied += width
+                pages.append(
+                    (local_offset + target * local_stride, offset + source * stride, size)
+                )
+        # A row holds one page per layer, so row order alternates layers; local
+        # address order keeps each layer's rows together to merge adjacent rows.
+        pages.sort()
+        merged: list[tuple[int, int, int]] = []
+        for local, remote, size in pages:
+            if (
+                merged
+                and merged[-1][0] + merged[-1][2] == local
+                and merged[-1][1] + merged[-1][2] == remote
+            ):
+                start, peer, length = merged.pop()
+                merged.append((start, peer, length + size))
+            else:
+                merged.append((local, remote, size))
+        segments: list[tuple[int, int, int]] = []
+        for local, remote, size in merged:
+            for copied in range(0, size, self.max_range_bytes):
+                width = min(size - copied, self.max_range_bytes)
+                segments.append((local + copied, remote + copied, width))
         if not segments:
             raise ValueError("RDMA receive has no byte regions")
         return segments
+
+    @staticmethod
+    def _wait(
+        pending: list[ReadBatch], read: AsyncRead, stop: threading.Event, keep: int
+    ) -> str | None:
+        """Wait until at most `keep` posts are pending; return why it failed, if it did."""
+        while True:
+            for batch in list(pending):
+                state = batch.state()
+                if state is ReadState.FAILED:
+                    return "status_failed"
+                if state is ReadState.SUCCEEDED:
+                    pending.remove(batch)
+            if len(pending) <= keep:
+                return None
+            if stop.is_set():
+                return "cancelled"
+            if monotonic() >= read.deadline:
+                return "deadline_after_post"
+            stop.wait(POLL_S)
 
     def run(
         self, read: AsyncRead, ready: Callable[[], bool], stop: threading.Event
@@ -117,6 +144,7 @@ class RdmaReadSession:
                     reason = "cancelled" if stop.is_set() else "deadline_before_post"
                     return
                 stop.wait(0.001)
+            pending: list[ReadBatch] = []
             for begin in range(0, len(segments), self.max_ranges_per_post):
                 ranges = segments[begin : begin + self.max_ranges_per_post]
                 batch = self.session.prepare(ranges)
@@ -133,14 +161,15 @@ class RdmaReadSession:
                 unknown = True
                 self.session.post(batch)
                 unknown = False
-                while batch.state() is not ReadState.SUCCEEDED:
-                    if batch.state() is ReadState.FAILED:
-                        reason = "status_failed"
-                        return
-                    if stop.is_set() or monotonic() >= read.deadline:
-                        reason = "cancelled" if stop.is_set() else "deadline_after_post"
-                        return
-                    stop.wait(0.001)
+                pending.append(batch)
+                failure = self._wait(pending, read, stop, MAX_POSTS_IN_FLIGHT - 1)
+                if failure is not None:
+                    reason = failure
+                    return
+            failure = self._wait(pending, read, stop, 0)
+            if failure is not None:
+                reason = failure
+                return
             success = monotonic() < read.deadline
         except Exception:
             logger.debug(
