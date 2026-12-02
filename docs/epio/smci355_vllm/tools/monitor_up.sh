@@ -25,11 +25,14 @@ if [ ! -x victoria-metrics-prod ]; then
     v=$(latest VictoriaMetrics/VictoriaMetrics)
     curl -sSL "https://github.com/VictoriaMetrics/VictoriaMetrics/releases/download/$v/victoria-metrics-linux-amd64-$v.tar.gz" | tar xz
 fi
-if ! ls -d grafana-*/ > /dev/null 2>&1; then
+# the unpacked release, not grafana-conf / grafana-data
+gdir() { local d; for d in "$M"/grafana-*/; do [ -x "$d/bin/grafana" ] && { echo "${d%/}"; return; }; done; }
+if [ -z "$(gdir)" ]; then
     g=$(latest grafana/grafana)
     curl -sSL "https://dl.grafana.com/oss/release/grafana-${g#v}.linux-amd64.tar.gz" | tar xz
 fi
-G=$(ls -d "$M"/grafana-*/ | head -1)
+G=$(gdir)
+[ -n "$G" ] || { echo "no Grafana release under $M"; exit 1; }
 [ -s grafana-conf/admin_password ] || { python3 -c "import secrets; print(secrets.token_urlsafe(12))" > grafana-conf/admin_password; chmod 600 grafana-conf/admin_password; }
 cat > grafana-conf/custom.ini << EOF
 [server]
