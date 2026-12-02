@@ -9,7 +9,9 @@
 |---|---|---|---|---|---|
 | A | **只有 decode，加注入**（EP16，每个 rank 128 条，qlen 8） | 3 | 50–60 分钟 | **能，最明显、最快** | 16 MB 一批的写或读慢约 66%，每卡 1 GB/s 也有 +15–21%；TC 0 或 1 MB 一批没有影响 |
 | A2 | **incast**：2 / 3 个来源同时打进一台 decode（EP16） | 5 | 60–70 分钟 | **能，比 A 更重** | 2:1 / 3:1 写 +88% / +131%，读 +141% / +217%；IO 走 TC 0 +0.1%。DO 上 2:1 / 3:1 只有 +15% / +39% |
+| A3 | **只有 decode，加 Moonshot 形状的 KV**（EP16，每个 rank 64 条；`launch2.sh`，结果都在 Grafana） | 3 | 40–50 分钟 | **能** | 16 MiB 一批 +12%，TC 0 +0.1%，2 MiB 一批 +0.3%，限速 25 GB/s 仍有 +11%；2:1 incast 时 TC 0 丢包、KV 尾延迟变长 |
 | B | **真实 PD**（MoRIIO READ）加高批量合成负载，再加注入 | 4（1P）或 5（2P） | 每段 30–50 分钟 | **注入部分能**；自然 KV 部分不能 | 注入：16 MB 一批慢 62–70%，TC 0 或 1 MB 一批没有影响，和 A 一样。自然 KV：TC 104 对 TC 0 差 ±0.6% |
+| B2 | **真实 PD，KV 全量传**（decode 关前缀缓存，每台 decode 约 22 GB/s 的 KV；`launch2.sh`） | 3 | 每段约 35 分钟 | 默认配置不能（KV 没到线速）；每次传输 4 个 QP 时有一点（+1.3–1.4%） | TC 104、TC 0、限在途每步都是 215 ms，TTFT 一样 |
 | C | 真实 PD 加 AgentX（并发 128） | 5 | 60–80 分钟 | **不能** | decode 每个 rank 只有 10–40 条在解码，EP 占比太小，自然 KV 和注入的影响都在约 14% 的噪声以内 |
 | D | 单测：只跑 mori EP 内核，加 IO | 3 | 20–50 分钟 | **能，但只在内核层面** | 大批量 READ 让 EP 内核慢 10–40 倍；KV 形状的 IO 只慢 5–20%，会低估端到端的影响 |
 | E | **EP32（Moonshot 那个 case），只有 decode，加注入**（每个 rank 128 条，全局 512，qlen 8） | 5 | 60–90 分钟 | **能** | 1 台 decode 线速读 +28%，4 台各收每股 5–10 GB/s 的突发 +25–27%，线速写进 1 台 +18%；TC 0 没有影响，拆成 1–2 MB 一批还剩 +1–7% |
@@ -22,6 +24,7 @@
    要确认在 Moonshot 的配置上也有效，再到 E 上跑一次（5 台，信号是 +18–28%，比 A 小）。
 3. **D 用来分析内核层面的原因。** 比如 READ 的在途量、主机内存这类端到端不好单独控制的因素。
 4. **C 不能用来复现。** 它只能说明在真实的 AgentX 负载下影响很小，不适合拿来调配置。
+5. **要在 Grafana 上看结果、按 KV 的真实形状比较缓解办法，用 A3 和 B2。** 它们走 `tools/launch2.sh`，所有数据实时推到自己的库里（先按 0.5 节搭好监控）。
 
 ## 0. 准备（只做一次）
 
@@ -93,6 +96,28 @@ tail -f logs/launch_$J.log
 - **改后面的阶段：** `logs/phases_<作业号>.txt` 在每个阶段开始前才读，作业运行中直接改这个文件就行。
   - 想暂停：在登录节点起一个 `sleep 7200 &`，然后把 `after:<它的 pid>:` 写到阶段文件最前面，启动器会等这个进程退出。
 - **结果：** `results/e2e/<运行名>/`。阶段结束后，启动器会自动生成 `summary.md`。
+
+### 0.5 监控：自己的 VictoriaMetrics 和 Grafana（A3、B2 要用）
+
+`tools/launch2.sh` 的阶段把窗口事件、decode 每步、EP 内核、KV 每次传输、PD 的 TTFT，以及 ainic-netmon 每 2 ms 的网卡计数器，实时推到一个 VictoriaMetrics，在 Grafana 的 `epio` 面板上看。面板怎么读见 [k31_smci355_grafana_zh.md](k31_smci355_grafana_zh.md)。
+
+登录节点上已经有好几套别人的库和 Grafana（8428、18428、28528、38428；23300、33000），先选两个空闲端口（`ss -ltn` 查），把工具包里写死的端口和实验名前缀换掉：
+
+```bash
+cd $K
+P=29528 G=24300                                                       # 自己的 VictoriaMetrics / Grafana 端口
+grep -rl -e 28528 -e 23300 tools e2e mb | xargs sed -i "s#28528#$P#g; s#23300#$G#g"
+sed -i "s#yutongwu-#$USER-#g" tools/launch2.sh                         # 实验名 <你的用户名>-<运行名>
+VM_PORT=$P GRAFANA_PORT=$G VM_DATA=/var/tmp/${USER}_epio/vmdata bash tools/monitor_up.sh   # 第一次会下载两个程序
+python3 tools/epio_dash.py                                            # 生成 epio 面板：monitor/grafana-conf/dashboards/epio.json
+curl -X POST -u admin:$(cat monitor/grafana-conf/admin_password) http://127.0.0.1:$G/api/admin/provisioning/dashboards/reload
+```
+
+- 库的数据在登录节点本地盘（`VM_DATA`），保留 1 年。计算节点通过登录节点的管理网地址（`tools/launch2.sh` 的 `EPIO_VM`）推数据。
+- Grafana 管理员密码在 `monitor/grafana-conf/admin_password`，不要提交，也不要发出去；看面板不用登录。
+- 公司网络到登录节点只放行 80 端口，用 Cursor / VS Code 的端口转发打开 `http://localhost:$G/d/epio`。
+- ainic-netmon：工具包里只有 `tools/netmon_bin/SOURCE`，程序要自己编，放到 `tools/netmon_bin/ainic-netmon`。源码在 ROCm/mori 主线的 `tools/netmon`：`cmake -S tools/netmon -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j`。
+- 启动器用 `tools/launch2.sh`，用法和 0.4 节一样：`setsid nohup bash tools/launch2.sh $J > /dev/null 2>&1 < /dev/null &`。注意它的 A3、B2 阶段里**第一台是 KV 来源 C（B2 里是 prefill），最后两台是 decode**，和 `launch.sh` 相反。
 
 ## A. EP16，只有 decode，加注入（最核心的 case）
 
@@ -192,6 +217,28 @@ cp tools/launch.sh logs/run_launch_$J.sh && setsid nohup bash logs/run_launch_$J
 - `python3 tools/ep32_win.py results/e2e/e1i_$J`：每个窗口的步时变化和每台节点的 CNP。
 - 每批的完成时间在 `inj_<窗口>_1/<来源>/inj/send.log` 的最后一行（每张卡的 `burst_ms_p50` / `burst_ms_p99`）。
 
+## A3. EP16，只有 decode，加 Moonshot 形状的 KV（`launch2.sh`）
+
+**用途：** 按 KV 的真实形状（一次落在几张卡上、每张卡 1 GiB、线速）看影响，比较 TC 0、拆小、限速、按步放行，以及 mori 自己的拆小设置。结论见 [k31_smci355_moonshot_traffic_zh.md](k31_smci355_moonshot_traffic_zh.md) 和 [k31_smci355_pd_mitigation_zh.md](k31_smci355_pd_mitigation_zh.md)。
+
+```bash
+J=$(sbatch --parsable --nodes=3 --time=04:00:00 tools/holder.sbatch)
+echo 'export PRE_RECV=1 CONC=64 SERVE_ENV="MAX_SEQS=64" OSL=128000 WARM=180 SERVE_TRIES=3' > logs/env_e1wx_$J.txt
+echo "base MK MKT0 MKc2 MKc4 MKp25" > logs/windows_e1wx_$J.txt
+echo "setup e1wx" > logs/phases_$J.txt
+setsid nohup bash tools/launch2.sh $J > /dev/null 2>&1 < /dev/null &
+```
+
+- **角色：** 第一台是 KV 来源 C，后两台是 decode（EP16），KV 只打第一台 decode。最后会自动再跑一次 base。
+- **阶段名要以 `e1w` 开头**（`e1wx`、`e1wi`……）。以 `e1i` 开头会进旧的 5 台 incast 阶段。
+- **窗口名** `MK[R][Hn|Hf][x2i|B][T0][l|h][方式]`（解析在 `e2e/windows.sh`）：
+  - `R`：decode 读（MoRIIO 的方向），不写是来源写；`Hn` / `Hf`：写进 decode 同 / 跨 NUMA 的主机内存；
+  - `x2i`：两个来源同时写一台（incast，env 文件里加 `export SOURCES="$C ${DECODE##* }"`）；`B`：只让第二个来源写；
+  - `T0`：KV 走 TC 0；`l` / `h`：四分之一 / 两倍的频率；
+  - 方式：不写是 16 MiB 一批、2 批在途；`s` 1 MiB 一批；`c<N>` N MiB 一批、1 批在途；`p<G>` 每卡限速 G GB/s；`g` 按 decode 的步放行（`SERVE_ENV` 加 `YT_STEP_TICK_PORT=47000`）；`w` 整次传输一次提交、只靠 mori 拆；`wk` 只开 mori 的 chunking；`wb<d>[q<q>]` mori chunking 1 MiB、SQ 深度 d、每次传输 q 个 QP。
+- **KV 的形状**写在 env 文件里：`MK_MB`（每张卡每次多少 MiB，默认 1024）、`MK_NICS`（每次几张卡，默认 3）、`MK_RATE`（每台 decode 每秒几次，默认 6.7）。接近真实 PD 的形状是 `MK_MB=170 MK_NICS=8 MK_RATE=5`。
+- 每个窗口约 3 分钟（IO 120 s，间隔 60 s），中间 profiler 采一次。预期：MK +12%，MKT0 +0.1%，MKc2 +0.3%，MKc4 +0.8%，MKp25 +11%。
+
 ## B. EP16 真实 PD 加高批量合成负载，再加注入
 
 **用途：** 在真实的 PD KV 路径上看自然的 KV 流量，并在高 EP 负载下注入 IO。
@@ -230,6 +277,29 @@ python3 e2e/pd_analyze.py results/e2e/pdh_$J results/e2e/pdht0_$J
 它会输出：
 - 按运行请求数和 KV 用量拟合后，每个窗口的步时变化（剔除 profiler 采集前后的点）；
 - 自然流量期间按秒对齐的 KV 流入、CNP 和步时，并把多次运行放在一起比较。
+
+## B2. EP16 真实 PD，KV 全量传（`launch2.sh`）
+
+**用途：** 真实 prefill 的 KV 量接近 Moonshot 时，看 KV 留在 TC 104、换到 TC 0、限在途、多开 QP 对 EP 和 TTFT 的影响。结论见 [k31_smci355_pd_mitigation_zh.md](k31_smci355_pd_mitigation_zh.md) 第 2 节。
+
+```bash
+J=$(sbatch --parsable --nodes=3 --time=04:00:00 tools/holder.sbatch)
+cat > logs/env_pdkr104_$J.txt << 'EOF'
+export CONC=128 ISL=66048 PREFIX_LEN=65536 PREFIXES=4 OSL=64 OSL_JITTER=0.25 WARM=300
+export SERVE_ENV="MAX_SEQS=64 EXTRA_ARGS=--no-enable-prefix-caching"
+export KVMODE=read KVTC=104 KV_ENV=""
+export SERVE_TRIES=3
+EOF
+echo "setup pdkr104" > logs/phases_$J.txt
+setsid nohup bash tools/launch2.sh $J > /dev/null 2>&1 < /dev/null &
+```
+
+- **角色：** 第一台是 prefill（TP8，也跑代理和负载），后两台是 decode（DP2 × TP8，EP16）。
+- **负载：** 每个请求 66,048 个 token，其中 65,536 个来自 4 个共享前缀。prefill 开着前缀缓存（`SERVE_ENV` 只给 decode，prefill 用 `PSERVE_ENV`，这里不设），只算最后 512 个；decode 关掉前缀缓存，所以每个请求的 KV 全量传。输出 64 个 token，并发 128。
+- **KV 量：** prefill 每秒完成约 22 个请求，每个约 2 GB；每台 decode 约 22 GB/s，每张卡的接收 2 ms p99 约 226 Gb/s。
+- **变体**（运行名不同就行，例如 `pdkr0`、`pdkrq`）：`KVTC=0`：KV 走 TC 0；`KV_ENV="MORI_IO_QP_PER_TRANSFER=4"`：每次传输 4 个 QP；mori 的拆小设置也写进 `KV_ENV`。这个镜像里的 mori 在提交批大小超过 SQ 深度时直接失败，所以要同时把 `MORI_IO_POST_BATCH_SIZE` 和 `VLLM_MORIIO_POST_BATCH_SIZE` 设成不超过深度。`VLLM_MORIIO_QP_PER_TRANSFER` 在这个 vLLM 里被忽略。
+- 自然流量 600 s，中间 profiler 采一次；TTFT、prefill 耗时、decode 等 KV 都推到面板的“真实 PD”一行。
+- WRITE 模式（`KVMODE=write`）在这个镜像上一上负载 TTFT 就到约 700 s，不要用。
 
 ## C. EP16 真实 PD 加 AgentX
 
@@ -368,6 +438,15 @@ python3 e2e/pd_analyze.py results/e2e/pd32_$J results/e2e/pd32t0_$J
 ```
 
 ## F. 读结果，以及可以调的旋钮
+
+### F.0 面板和分析脚本（A3、B2）
+
+- **面板** `http://localhost:<G>/d/epio`，上方选实验 `<用户名>-<运行名>`：窗口时间线、decode 每步、EP（每次采样、每一步）、KV 每次传输的 p50 / p99、真实 PD 的 TTFT、网卡 2 ms、每个窗口的汇总表。
+- 每个阶段跑完，启动器自动算汇总表（`results/e2e/<运行名>/epio_summary.md`，也在面板上），并把 ainic-netmon 的记录重导一遍。
+- `python3 tools/env_table.py results/e2e/<运行名> --experiment <实验> --target <被写的 decode>`：注入窗口一行一个，单步变化、被写节点收到的 ECN、KV 每次耗时和单卡速率、重传、窗口用的 mori 设置。
+- `python3 tools/burst_align.py results/e2e/<运行名> prof_<采样> --exp <实验> --node <DP0 所在的节点> --out x.png`：一次 profiler 采样里，KV 突发、ECN 和每一步时长对齐画在一张图上。
+- `python3 tools/ep_push.py results/e2e/<运行名> prof_<采样> --push http://127.0.0.1:<P> --experiment <实验> --wait 0 --steps-only`：给面板补推某次采样的每步数据。
+- 网卡读数的含义：2 ms 读数是计数器差值除以时间差，单点有约 ±5% 的抖动（超过线速的点是采样时刻误差）；一段时间的平均用计数器的总增量除以总时长。
 
 ### F.1 文件
 

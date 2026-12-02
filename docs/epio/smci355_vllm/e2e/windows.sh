@@ -117,8 +117,8 @@ window() {
         k=${BASH_REMATCH[1]} mod=${BASH_REMATCH[2]}
         (( k <= ${#srcs[@]} )) || { ev "$name" "skipped: $k IO sources wanted, ${#srcs[@]} given"; return 0; }
     fi
-    local kvargs="" kvmem="" kvsrc=0 s pm im
-    if [[ $name =~ ^MK(R?)(H[nf])?(x[2-9]i?|B)?(T0)?([lh]?)(p[0-9]+|s|c[0-9]+|g)?$ ]]; then
+    local kvargs="" kvmem="" kvsrc=0 s pm im INJ_ENV=""
+    if [[ $name =~ ^MK(R?)(H[nf])?(x[2-9]i?|B)?(T0)?([lh]?)(p[0-9]+|s|c[0-9]+|g|w|wk|wb[0-9]+(q[0-9]+)?)?$ ]]; then
         local xs=${BASH_REMATCH[3]} lv=${BASH_REMATCH[5]} md=${BASH_REMATCH[6]} rate=${MK_RATE:-6.7} rd=${BASH_REMATCH[1]}
         [ -n "${BASH_REMATCH[4]}" ] && tc=0
         case ${BASH_REMATCH[2]} in Hn) kvmem="--mem host --numa local" ;; Hf) kvmem="--mem host --numa remote" ;; esac
@@ -129,6 +129,15 @@ window() {
             # g: the decode's DP rank 0 sends its step ticks to itself and to C (e2e/e1.sh YT_STEP_TICK_HOSTS)
             g) kvargs="--gate-port ${MK_GATE_PORT:-47000} --gate-mb ${MK_GATE_MB:-256}"
                [ -z "$rd" ] && kvargs="$kvargs --gate-bind 0.0.0.0" ;;
+            # w: each transfer's MK_MB per NIC in one batch_write, split only by MoRI IO itself: w with its defaults,
+            # wk with its chunking on (default chunk size and count), wb<d>[q<q>] chunked into 1 MiB WRs with an SQ
+            # depth of d on q QPs per transfer (default 1): at most d x q MiB of a transfer in flight
+            w) mb=${MK_MB:-1024} inf=1 ;;
+            wk) mb=${MK_MB:-1024} inf=1 INJ_ENV="MORI_IO_ENABLE_CHUNKING=1" ;;
+            wb*) local wd=${md#wb} wq=1
+                 [[ $wd == *q* ]] && { wq=${wd#*q}; wd=${wd%q*}; }
+                 mb=${MK_MB:-1024} inf=1
+                 INJ_ENV="MORI_IO_ENABLE_CHUNKING=1 MORI_IO_CHUNK_BYTES=1048576 MORI_IO_MAX_CHUNKS=4096 MORI_IO_QP_MAX_SEND_WR=$wd MORI_IO_POST_BATCH_SIZE=$wd MORI_IO_QP_PER_TRANSFER=$wq" ;;
         esac
         case $xs in
             x*) k=${xs:1:1}
@@ -142,6 +151,7 @@ window() {
         kvargs="--kv-mb ${MK_MB:-1024} --kv-rate $rate --kv-nics ${MK_NICS:-3} $kvargs"
     fi
     ev "$name" start
+    [ -n "$INJ_ENV" ] && ev "${name}_mori_env" "$INJ_ENV"
     EPIO_WIN=$name
     case "$name" in
         I[WR]k1x[2-9]*)

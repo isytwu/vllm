@@ -4,7 +4,7 @@
 
 ## 先说结论
 
-1. **真实 PD（vLLM K3.1 默认的 MoRIIO READ）里，KV 不拖慢 EP。** KV 量已经接近 Moonshot（每台 decode 每秒约 19 GB），但 KV 留在 TC 104、换到 TC 0、限制在途，每步都是 215 ms，TTFT 也一样。原因是真实 KV 每次传输只用一个 QP、按层读，每张卡只到 200–230 Gb/s，没到线速，交换机里排不起队。所以 READ 模式下不用改配置；TC 0 和限在途没有好处，TC 0 还带来少量重传。
+1. **真实 PD（vLLM K3.1 默认的 MoRIIO READ）里，KV 不拖慢 EP。** KV 量已经接近 Moonshot（每台 decode 每秒约 22 GB），但 KV 留在 TC 104、换到 TC 0、限制在途，每步都是 215 ms，TTFT 也一样。原因是真实 KV 每次传输只用一个 QP、按层读，每张卡只到 200–230 Gb/s，没到线速，交换机里排不起队。所以 READ 模式下不用改配置；TC 0 和限在途没有好处，TC 0 还带来少量重传。
 2. **想让 KV 更快（多开 QP、开 chunking）时，要配合限在途或 TC 0。** 注入的线速 KV 让每步慢 12.5%；1 MB 一块、每次传输 4 块在途的配置在真实 PD 上能正常跑。在途量按一次传输算（QP 数 × SQ 深度 × 块大小），多开 QP 时深度要跟着调小。配置写在第 5 节，也写进了 mori 的文档。
 3. **KV 和 EP 错开有效，但不如小批或 TC 0 实用。** decode 每进入一步发一个信号，KV 只在步与步之间的空档里发（读、写两个方向都测了），EP 的影响从 +4.6% 降到 +0.1%；代价是 KV 每次多等约一步（p50 约 230–270 ms，p99 约 2 s），而且空档每台每秒只能放约 10 GB：Moonshot 的 KV 量下只能运走一半，越积越多。同样的 KV 用 4 MB 小批或 TC 0，EP 只慢 0.1%–0.4%，KV 不增加延迟。
 4. **incast 时 TC 0 加小批两全其美**：TC 0 单独用时每秒重传约 10 万个包，叠上 2 MB 小批后重传为 0，EP 只慢 0.7%（TC 104 是 +9.1%）。
@@ -18,7 +18,7 @@
 
 - 3 台：1 台 prefill（TP8），2 台 decode（DP2 × TP8 × DCP8 = EP16，每个 rank 64 条）。MoRIIO，KV 在 READ 模式下由 decode 读，WRITE 模式下由 prefill 写。
 - 负载（`e2e/loadgen.py`）：每个请求 66,048 个 token，其中 65,536 个来自 4 个共享前缀（prefill 的前缀缓存里有，只算后面 512 个），decode 关掉前缀缓存，所以每个请求的完整 KV 都要从 prefill 传到 decode；输出 64 个 token（± 25%），请求周转快，KV 量大。并发 128（每个 decode rank 64）。
-- 每个请求的 KV 约 1.35 GB（MLA 24 层 fp8 约 0.91 GB，KDA 69 层 float32 状态约 0.43 GB），8 张卡各读约 170 MB。
+- 每个请求传的 KV 约 2 GB，8 张卡各读约 250 MB：按网卡计数，prefill 每秒发出 44.6 GB、完成 22.3 个请求。只按 MLA（24 层 fp8）和 KDA（69 层 float32 状态）估算是 1.35 GB，差的部分没有拆。
 - 每段先跑 300 秒热身，再测 600 秒自然流量：ainic-netmon 2 ms 记录网卡，中间 profiler 采一次 EP 内核，代理记录每个请求的 TTFT、prefill 耗时和 decode 等 KV 的时间。
 
 ### 1.2 注入的 KV（错开、incast）
@@ -39,7 +39,7 @@
 | `pdkrqb_7248` | TC 104，4 个 QP，每个 QP 1 MB 一块、最多 4 块在途 | 215.0 ms | 391 / 339 µs | 3,343 | 0 | 1190 / 1830 ms | 604 / 794 ms |
 | `pdkrq2_7248` | `pdkrq` 再跑一次 | 214.9 ms | 370 / 435 µs | 3,399 | 0 | 1103 / 1871 ms | 598 / 794 ms |
 
-- KV 量已经接近 Moonshot：decode 每张卡平均收 47 Gb/s，其中 EP 约 28 Gb/s，KV 约 19 Gb/s，每台 decode 每秒约 19 GB；prefill 每秒完成约 20 个请求。
+- KV 量已经接近 Moonshot：decode 每张卡平均收 47 Gb/s，其中 EP 约 25 Gb/s，KV 约 22 Gb/s（收减发：EP 在两台 decode 之间对称互发），每台 decode 每秒约 22 GB，两台合计 44 GB/s，和 prefill 发出的 44.6 GB/s 对得上；prefill 每秒完成约 22 个请求。
 - KV 的突发：每张卡每 2 ms 的接收 p90 196 Gb/s、p99 226 Gb/s，9% 的时间超过 200 Gb/s；拆小后 p99 206 Gb/s，超过 200 Gb/s 的时间降到 1.6%。
 - **三种做法每步一样（215 ms），EP 不受影响，TC 0 和拆小都没有好处**（只去掉了 CNP；TC 0 还带来每秒 23 个重传包）。
 ![真实 PD（READ，TC 104）：decode n09-21 每张卡的接收和发送，每个点是 ainic-netmon 的一个读数（约 2 ms）](img/pdk_read_traffic.png)
@@ -50,8 +50,8 @@
 
 这两张图只能看出 KV 的形状（什么时候来、多快、落在哪几张卡上），看不出 EP 有没有被拖慢：EP 的字节一个不少，只是摊到更长的一步里，发送曲线和每步时长的趋势对不上。要看 KV 有没有拖慢 EP，看同一时刻 decode 收到的 ECN 标记和每一步的时长，见 `k31_smci355_grafana_zh.md` 第 4 节。
 
-- **原因不是错开，是 KV 没到线速。** profiler 里 CPU 经常在 GPU 还在算上一步时就进入下一步（上一步的 14–138 ms 处），新请求的 KV 读就在这时发起，和上一步的 EP 重叠；每台 decode 每步要收约 3.2 GB，按每张卡约 200 Gb/s 要 16 ms，比步与步之间的空档（约 11 ms）长。但真实 KV 每次传输只用一个 QP、按层读，每张卡的突发只有约 200–230 Gb/s，加上 EP 的约 31 Gb/s，离 400 Gb/s 的出口还远，交换机里排不起队（decode 每秒只收到 45 个 CNP）。注入的 KV 是 16 MB 一批、2 批在途的线速长串（380–420 Gb/s），所以会拖慢 EP（`e1x_7115`：+12.5%）。
-- **把 KV 调快（每次传输 4 个 QP），EP 就开始受一点影响。** 每张卡的突发 p99 从 226 Gb/s 涨到 354 Gb/s（最高 536，2% 的时间超过 300 Gb/s），decode 每秒收到的 CNP 从 45 个涨到 3,598 个；TC 104 下每步 215.1 ms、dispatch 387 µs，换到 TC 0 后 212.2 ms、357 µs，差 1.4% / 8%。影响比注入的线速 KV 小得多（那边每张卡 1 GiB 一串，这里每张卡每次只有约 170 MB），但方向一样：KV 越接近线速，越需要 TC 0 或限在途。
+- **原因不是错开，是 KV 没到线速。** profiler 里 CPU 经常在 GPU 还在算上一步时就进入下一步（上一步的 14–138 ms 处），新请求的 KV 读就在这时发起，和上一步的 EP 重叠；每台 decode 每步要收约 4.7 GB，按每张卡约 200 Gb/s 要约 24 ms，比步与步之间的空档（约 11 ms）长。但真实 KV 每次传输只用一个 QP、按层读，每张卡的突发只有约 200–230 Gb/s，加上 EP 的约 31 Gb/s，离 400 Gb/s 的出口还远，交换机里排不起队（decode 每秒只收到 45 个 CNP）。注入的 KV 是 16 MB 一批、2 批在途的线速长串（突发时 2 ms 读数的中位数约 386 Gb/s），所以会拖慢 EP（`e1x_7115`：+12.5%）。
+- **把 KV 调快（每次传输 4 个 QP），EP 就开始受一点影响。** 每张卡的突发 p99 从 226 Gb/s 涨到 354 Gb/s（2% 的时间超过 300 Gb/s；个别超过 400 Gb/s 的 2 ms 读数是采样时刻误差），decode 每秒收到的 CNP 从 45 个涨到 3,598 个；TC 104 下每步 215.1 ms、dispatch 387 µs，换到 TC 0 后 212.2 ms、357 µs，差 1.4% / 8%。影响比注入的线速 KV 小得多（那边每张卡 1 GiB 一串，这里每张卡每次只有约 170 MB），但方向一样：KV 越接近线速，越需要 TC 0 或限在途。
 - **限在途要按一次传输算，不是按 QP 算。** 4 个 QP 再加“每个 QP 1 MB 一块、最多 4 块在途”（`pdkrqb_7248`）后，每次传输仍有 4 × 4 × 1 MB = 16 MB 在途，突发 p99 只从 354 降到 322 Gb/s，CNP 和每步都没变（215.0 ms）。要把一次传输压到几 MB，SQ 深度要随 QP 数调小（4 个 QP 时深度 1）。注意 vLLM 这个版本忽略 `VLLM_MORIIO_QP_PER_TRANSFER`（日志里有警告），QP 数要写在 `kv_connector_extra_config` 的 `qp_per_transfer` 里，或者用 mori 的 `MORI_IO_QP_PER_TRANSFER`（这两段生效的是后者）。
 - combine 比 decode-only 时长（约 250 µs → 360–440 µs），TC 0 下也一样，是真实负载（66k 的上下文、每一步都有新请求进来）造成的，不是 KV。
 - KV 再翻倍（输出 32 个 token，`pdkrh_7115`）时，瓶颈先到 prefill：decode 每张卡只从 47 涨到 50 Gb/s，TTFT p99 涨到 4.3 s（请求在 prefill 排队）。一台 prefill 每秒约 20 个这样的请求就满了。
@@ -71,7 +71,7 @@ profiler 的时间线（decode-only，每个 rank 64 条，`e1x_7112` 的 base�
 
 - 每步约 185 ms（PD 里约 210 ms），92 层 MoE，dispatch + combine 合计约 56 ms，只占 30%。
 - 层与层之间有 0.5–1 ms 的空档；步与步之间有一段约 9.5 ms（PD 里约 11 ms）完全没有 EP 的时间，GPU 在算线性注意力的状态、draft 模型和机内通信。
-- 按线速算，这段空档每张卡每步最多能放约 6 ms × 45 GB/s ≈ 270 MB，每台 decode 每秒约 11–12 GB。Moonshot 那种 KV（每台每秒约 20 GB）装不下；真实 PD 的 KV（每台每秒约 19 GB）也装不下。
+- 按线速算，这段空档每张卡每步最多能放约 6 ms × 45 GB/s ≈ 270 MB，每台 decode 每秒约 11–12 GB。Moonshot 那种 KV（每台每秒约 20 GB）装不下；真实 PD 的 KV（每台每秒约 22 GB）也装不下。
 - decode-only 时 CPU 在上一步最后一个 combine 之后约 3 ms 进入下一步（离下一个 dispatch 约 6 ms），正好在空档里；真实 PD 里 CPU 常常提前进入（见 2.1），所以 READ 模式的 KV 读并不在空档里。
 
 ### 3.2 怎么错开

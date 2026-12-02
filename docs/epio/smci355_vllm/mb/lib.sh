@@ -153,7 +153,8 @@ inj_start() {
         INJ_PIDS+=("$(cxbg "$pas" "$od/inj/recv.log" "MB_MORI=pr996 IOTC=$iotc ${INJ_PTASK:-} bash $W/mb/py.sh $W/mb/io_inject.py recv --devs 0-7 --port-base $pb ${INJ_PMEM:---mem gpu} --buf-gb ${INJ_BUF_GB:-1} --serve-forever --accept-timeout 3600 --out $od/inj/recv")")
         sleep 20
     fi
-    INJ_PIDS+=("$(cxbg "$ini" "$od/inj/send.log" "MB_MORI=pr996 IOTC=$iotc bash $W/mb/py.sh $W/mb/io_inject.py send --op $op --peer ${CTL[$pas]} --devs 0-7 --port-base $pb ${INJ_IMEM:---mem gpu} --buf-gb ${INJ_BUF_GB:-1} $sargs --out $od/inj/send")")
+    # INJ_ENV (e2e/windows.sh MK...w*): MoRI IO settings of the initiator, the side that splits and posts the transfer
+    INJ_PIDS+=("$(cxbg "$ini" "$od/inj/send.log" "MB_MORI=pr996 IOTC=$iotc ${INJ_ENV:-} bash $W/mb/py.sh $W/mb/io_inject.py send --op $op --peer ${CTL[$pas]} --devs 0-7 --port-base $pb ${INJ_IMEM:---mem gpu} --buf-gb ${INJ_BUF_GB:-1} $sargs --out $od/inj/send")")
 }
 # netmon_start <outdir> <experiment> <nodes...>: ainic-netmon (ROCm/mori PR #1000, tools/netmon_bin) on each node, on the
 # host and unprivileged (RDMA netlink counters of every NIC every 2 ms, ethtool every 1 s: NETMON_INTERVAL), into
