@@ -154,6 +154,7 @@ class SimpleCPUOffloadScheduler:
         disk_capacity_bytes: int = 0,
         use_page_cache: bool = False,
         num_cpu_blocks: int | None = None,
+        lazy_target_blocks: int | None = None,
     ):
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
@@ -246,7 +247,7 @@ class SimpleCPUOffloadScheduler:
         # Store metadata
         self._lazy_mode = lazy_offload
         if self._lazy_mode:
-            self._target_free = self._estimate_lazy_target_blocks(
+            self._target_free = lazy_target_blocks or self._estimate_lazy_target_blocks(
                 kv_cache_config,
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 self.cp_world_size,

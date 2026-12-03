@@ -113,6 +113,13 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError("num_cpu_blocks must be a positive integer")
 
         lazy_offload = bool(extra_config.get("lazy_offload", False))
+        # GPU free-queue blocks the lazy scan covers per step; default derives it from
+        # max_num_batched_tokens, which an external hit allocating at admission can exceed.
+        lazy_target_blocks = extra_config.get("lazy_offload_target_blocks")
+        if lazy_target_blocks is not None and (
+            type(lazy_target_blocks) is not int or lazy_target_blocks <= 0
+        ):
+            raise ValueError("lazy_offload_target_blocks must be a positive integer")
 
         kv_offload_backend = str(extra_config.get("kv_offload_backend", "cpu"))
         if kv_offload_backend not in VALID_KV_OFFLOAD_BACKENDS:
@@ -202,6 +209,7 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 disk_capacity_bytes=disk_capacity_bytes if disk_mode else 0,
                 use_page_cache=use_page_cache if disk_mode else False,
                 num_cpu_blocks=num_cpu_blocks,
+                lazy_target_blocks=lazy_target_blocks,
             )
         elif role == KVConnectorRole.WORKER:
             self.worker_handler = SimpleCPUOffloadWorker(
