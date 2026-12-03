@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import weakref
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import AbstractContextManager
@@ -217,6 +218,12 @@ class BlockPool:
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
         self.lease_guard: BlockLeaseGuard | None = None
         self.eviction_order_policy: BlockEvictionOrderPolicy | None = None
+        # Test knob: withhold min(max, free // div) free blocks from admission, as
+        # Peer L1's lease guard does, without Peer L1.
+        self._reserve_div = int(os.environ.get("VLLM_TEST_FREE_BLOCK_RESERVE_DIV", "0"))
+        self._reserve_max = int(
+            os.environ.get("VLLM_TEST_FREE_BLOCK_RESERVE_MAX", "16384")
+        )
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -1036,6 +1043,8 @@ class BlockPool:
         free = self.free_block_queue.num_free_blocks
         if self.lease_guard is not None:
             free = max(0, free - self.lease_guard.admission_reserve())
+        elif self._reserve_div > 0:
+            free -= min(self._reserve_max, free // self._reserve_div)
         return free
 
     def get_num_uncached_free_blocks(self, limit: int) -> int:
