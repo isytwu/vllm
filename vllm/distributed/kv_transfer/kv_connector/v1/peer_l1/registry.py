@@ -56,6 +56,7 @@ class Domain:
     timeout_s: float = 1.0
     min_gain_pages: int = MIN_GAIN_PAGES
     decode_eviction_order: bool = True
+    lend: bool = True
 
     @classmethod
     def from_options(cls, options: dict[str, Any]) -> "Domain":
@@ -73,6 +74,7 @@ class Domain:
             "read_timeout_s",
             "rebuild_sliding_window",
             "decode_eviction_order",
+            "lend",
         }
         unknown = options.keys() - allowed
         if unknown:
@@ -89,6 +91,9 @@ class Domain:
         eviction_order = options.get("decode_eviction_order", True)
         if not isinstance(eviction_order, bool):
             raise ValueError("Peer L1 decode_eviction_order must be a boolean")
+        lend = options.get("lend", True)
+        if not isinstance(lend, bool):
+            raise ValueError("Peer L1 lend must be a boolean")
         result = cls(
             instance_id=str(options.get("instance_id", "")),
             compatibility_id=str(options.get("kv_compatibility_id", "")),
@@ -105,9 +110,12 @@ class Domain:
             ),
             timeout_s=float(options.get("read_timeout_s", 1.0)),
             decode_eviction_order=eviction_order,
+            lend=lend,
         )
         if result.role not in ("full", "decode"):
             raise ValueError("Peer L1 role must be full or decode")
+        if result.role == "decode" and not result.lend:
+            raise ValueError("Peer L1 decode role only lends; lend=false is for readers")
         if result.protected_cap_blocks is not None and result.protected_cap_blocks < 0:
             raise ValueError("Peer L1 protected_cap_blocks must be nonnegative")
         if not math.isfinite(result.timeout_s) or result.timeout_s <= 0:

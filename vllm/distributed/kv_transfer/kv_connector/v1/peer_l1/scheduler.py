@@ -130,6 +130,9 @@ class PeerScheduler:
         # TP>1: drained receives and how many TP ranks have reported each.
         self._drained_grants: dict[str, tuple[Grant, int]] = {}
         self.window, self.pin_cap = window, pin_cap
+        # A reader that nobody reads from (a P/D prefill) keeps its read row limit
+        # but lends at most one row, so its owner reserves no admission headroom.
+        self.owner_window = window if self.domain.lend else 1
         self.timeout = RPC_TIMEOUT_MS
         self.busy_timeout = BUSY_TIMEOUT_S
         if min(window, pin_cap) <= 0:
@@ -277,7 +280,7 @@ class PeerScheduler:
         local = next(member for member in metadata.members if member.rank == self.rank)
         assert self._pool is not None
         self._reserve = min(
-            self.window, self._pool.free_block_queue.num_free_blocks // 9
+            self.owner_window, self._pool.free_block_queue.num_free_blocks // 9
         )
         if self.protected_cap is not None:
             self._reserve = min(self._reserve, self.protected_cap // 2)
@@ -285,7 +288,7 @@ class PeerScheduler:
             local.endpoint,
             local.epoch,
             self.cache.num_blocks,
-            window=self.window,
+            window=self.owner_window,
             pin_cap=self.pin_cap,
             initial_window=self._reserve,
             protected_cap=self.protected_cap,
@@ -944,7 +947,7 @@ class PeerScheduler:
             owner_stats = self._owner.absorb_stats()
             if (
                 self.decode_only
-                or min(self.window, physical_free // 9)
+                or min(self.owner_window, physical_free // 9)
                 > owner_stats["owner_effective_window"]
             ):
                 self._owner.complete_absorb(physical_free)
