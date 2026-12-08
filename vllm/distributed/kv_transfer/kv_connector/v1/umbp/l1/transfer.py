@@ -89,12 +89,13 @@ def plan_ranges(
 
 
 class _Endpoint:
-    """One MoRI-IO engine with an RDMA backend and the memory it registered."""
+    """One MoRI-IO engine and the memory it registered: device memory of a
+    peer on the same host is read over XGMI, everything else over RDMA."""
 
     def __init__(self, host: str) -> None:
-        # MoRI routes device memory of a peer on the same host over XGMI and
-        # everything else over RDMA; MORI_DISABLE_AUTO_XGMI is process-wide and
-        # would also move the P/D connector's same-host reads onto RDMA.
+        # MoRI does not add XGMI by itself for a peer in another process. XGMI
+        # between processes needs every GPU visible with the same numbering and
+        # a shared PID namespace.
         from mori import cpp
         from mori.io import (
             BackendType,
@@ -102,12 +103,17 @@ class _Endpoint:
             IOEngineConfig,
             PollCqMode,
             RdmaBackendConfig,
+            XgmiBackendConfig,
         )
 
         self._cpp = cpp
         self.engine = IOEngine(
             f"umbp-l1-{uuid4().hex}", IOEngineConfig(host=host, port=0)
         )
+        try:
+            self.engine.create_backend(BackendType.XGMI, XgmiBackendConfig())
+        except Exception:
+            logger.warning("UMBP L1: no XGMI backend, peers are read over RDMA")
         self.engine.create_backend(
             BackendType.RDMA,
             RdmaBackendConfig(1, -1, 1, PollCqMode.POLLING, enable_notification=False),
