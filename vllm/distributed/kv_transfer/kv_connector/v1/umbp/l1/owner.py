@@ -20,7 +20,7 @@ from vllm.v1.core.kv_cache_utils import get_block_hash, get_group_id
 from .config import STATS_LOG_INTERVAL_S, L1Config
 from .index import MasterPublisher, owner_node_id
 from .keys import L1KeyCodec
-from .messages import Advertisement, OwnerInfo, ResolveReply, ResolveRequest
+from .messages import OwnerInfo, ResolveReply, ResolveRequest
 from .tags import TagTable, VersionCounter, tag_table_name
 
 if TYPE_CHECKING:
@@ -76,7 +76,7 @@ class L1Owner:
             self._tags.name,
         )
 
-    def bind(self, codec: L1KeyCodec, adverts: list[Advertisement]) -> None:
+    def bind(self, codec: L1KeyCodec, adverts: list[bytes]) -> None:
         self._codec = codec
         with self._lock:
             self._info = OwnerInfo(self.node_id, self._incarnation, adverts)

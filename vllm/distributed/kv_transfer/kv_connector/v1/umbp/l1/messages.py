@@ -33,7 +33,8 @@ class OwnerInfo(msgspec.Struct, frozen=True):
 
     node_id: str
     incarnation: str
-    adverts: list[Advertisement]
+    # msgpack-encoded Advertisement of each TP rank, in rank order.
+    adverts: list[bytes]
 
 
 class ResolveReply(msgspec.Struct):

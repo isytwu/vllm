@@ -143,6 +143,8 @@ def test_resolve_stops_at_first_miss_and_alias_keeps_version(lender):
 
 
 def test_resolve_server_round_trip(lender):
+    adverts = [b"rank0-registration", b"rank1-registration"]
+    lender.bind(CODEC, adverts)
     key = cache(lender, row=5, i=11)
     lender.end_schedule(0)
     lender.step_done(0)
@@ -150,6 +152,7 @@ def test_resolve_server_round_trip(lender):
     reply = client.call(f"127.0.0.1:{lender._server.port}", ResolveRequest([key], True))
     assert reply is not None and reply.rows == [5]
     assert reply.owner is not None and reply.owner.node_id == lender.node_id
+    assert reply.owner.adverts == adverts
 
 
 def test_reader_plans_the_longest_owner_run(monkeypatch):

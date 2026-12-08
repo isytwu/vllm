@@ -28,6 +28,7 @@ from vllm.forward_context import ForwardContext
 from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 from .data import (
     BlockIdentityCodec,
@@ -233,6 +234,10 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         groups = kv_cache_config.kv_cache_groups
         if len(groups) != 1:
             raise NotImplementedError("UMBP L1 supports one KV cache group")
+        # Other managers move cached hashes between blocks (copy-on-write)
+        # without uncaching the source, which a published row cannot survive.
+        if not issubclass(groups[0].manager_config.manager_cls, FullAttentionManager):
+            raise NotImplementedError("UMBP L1 supports full-attention KV only")
         if self._topology.pp_size > 1:
             raise NotImplementedError("UMBP L1 does not support pipeline parallelism")
         block_size = groups[0].block_size
