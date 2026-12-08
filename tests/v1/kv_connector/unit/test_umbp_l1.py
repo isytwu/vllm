@@ -20,6 +20,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.l1.config import L1Config
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.l1.keys import L1KeyCodec
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.l1.messages import (
     L1Job,
+    OwnerInfo,
     ResolveRequest,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.l1.tags import TagTable
@@ -250,3 +251,25 @@ def test_same_host_reader_loads_tags_from_the_owner_table():
         assert io._read_tags(job, session)[0] == 0
     finally:
         table.unlink()
+
+
+def test_reader_does_not_retry_l1_after_a_failed_read(monkeypatch):
+    node = index.owner_node_id("a", "inc", "127.0.0.1:1")
+    info = OwnerInfo(node, "inc", [])
+    found = reader._Found(node, "inc", [7, 8, 9], [1, 2, 3])
+    plan = reader.L1Reader(config(min_blocks=1), block_size=4, group_id=0)
+    plan.bind(CODEC)
+    monkeypatch.setattr(plan, "_find", lambda wanted: found)
+    plan._owners[node] = info
+    request = Request("r", num_tokens=16, block_hashes=[hashed(i) for i in range(4)])
+    assert plan.lookup(request, 0) is None
+    deadline = time.monotonic() + 5
+    while (tokens := plan.lookup(request, 0)) is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert tokens == 12
+    assert plan.allocated(request, [0, 1, 2, 3], 12)
+    # The read failed and vLLM rescheduled the request: no second L1 read.
+    assert plan.lookup(request, 0) == 0
+    plan.finished("r")
+    assert plan.lookup(request, 0) is None
+    plan.close()

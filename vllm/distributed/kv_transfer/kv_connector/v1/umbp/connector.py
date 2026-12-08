@@ -445,7 +445,7 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             l1 = L1StepMetadata(step)
             if self._l1_reader is not None:
                 for request_id in scheduler_output.finished_req_ids:
-                    self._l1_reader.discard(request_id)
+                    self._l1_reader.finished(request_id)
                 l1.jobs, l1.owners = self._l1_reader.take()
             if self._l1_owner is not None:
                 self._l1_owner.end_schedule(step)
@@ -464,7 +464,7 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> tuple[bool, dict[str, Any] | None]:
         self._l1_chosen.discard(request.request_id)
         if self._l1_reader is not None:
-            self._l1_reader.discard(request.request_id)
+            self._l1_reader.finished(request.request_id)
         if self.connector_scheduler is None:
             return False, None
         return self.connector_scheduler.request_finished(request, block_ids)

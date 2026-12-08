@@ -99,6 +99,9 @@ class L1Reader:
         self._lookups: dict[str, _Lookup] = {}
         self._plans: dict[str, _Plan] = {}
         self._jobs: list[L1Job] = []
+        # Requests already given an L1 read: a rescheduled one (its read
+        # failed) recomputes instead of reading the same owner again.
+        self._attempted: set[str] = set()
         self._new_owners: dict[str, OwnerInfo] = {}
         self._sent_owners: set[tuple[str, str]] = set()
         self.stats = {
@@ -125,6 +128,8 @@ class L1Reader:
             len(request.block_hashes), (request.num_tokens - 1) // self._block_size
         )
         rid = request.request_id
+        if rid in self._attempted:
+            return 0
         pending = self._lookups.get(rid)
         if pending is not None and (
             pending.request is not request
@@ -215,6 +220,7 @@ class L1Reader:
         if (found.node_id, found.incarnation) not in self._sent_owners:
             self._new_owners[found.node_id] = owner
             self._sent_owners.add((found.node_id, found.incarnation))
+        self._attempted.add(request.request_id)
         self._jobs.append(
             L1Job(
                 request.request_id,
@@ -235,6 +241,10 @@ class L1Reader:
         if pending is not None:
             pending.future.cancel()
         self._plans.pop(request_id, None)
+
+    def finished(self, request_id: str) -> None:
+        self.discard(request_id)
+        self._attempted.discard(request_id)
 
     def take(self) -> tuple[list[L1Job], dict[str, OwnerInfo]]:
         jobs, owners = self._jobs, self._new_owners
