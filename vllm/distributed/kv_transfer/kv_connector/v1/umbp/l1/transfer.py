@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import os
 import queue
 import threading
 import time
@@ -93,8 +92,9 @@ class _Endpoint:
     """One MoRI-IO engine with an RDMA backend and the memory it registered."""
 
     def __init__(self, host: str) -> None:
-        # Peers on the same host must not be routed over XGMI.
-        os.environ.setdefault("MORI_DISABLE_AUTO_XGMI", "1")
+        # MoRI routes device memory of a peer on the same host over XGMI and
+        # everything else over RDMA; MORI_DISABLE_AUTO_XGMI is process-wide and
+        # would also move the P/D connector's same-host reads onto RDMA.
         from mori import cpp
         from mori.io import (
             BackendType,
