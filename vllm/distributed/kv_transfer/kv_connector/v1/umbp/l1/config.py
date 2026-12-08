@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from typing import Any
 
 ROLES = ("reader", "owner", "both")
-STATS_LOG_INTERVAL_S = 60.0
+# Matches vLLM's own stats logging interval.
+STATS_LOG_INTERVAL_S = 10.0
 _FIELDS = {
     "role",
     "master_address",

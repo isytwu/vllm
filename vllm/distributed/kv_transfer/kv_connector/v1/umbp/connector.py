@@ -25,6 +25,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetricT,
 )
 from vllm.forward_context import ForwardContext
+from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
 
@@ -54,6 +55,8 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
+
+logger = init_logger(__name__)
 
 
 class UMBPStoreKVEvents(KVConnectorKVEvents):
@@ -252,6 +255,12 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             self._l1_namespace = UMBPNamespace.from_vllm_config(
                 vllm_config, kv_cache_config, include_foreign=False
             ).value
+            logger.info(
+                "UMBP L1 %s, rank %d: namespace %s",
+                config.role,
+                self._topology.tp_rank,
+                self._l1_namespace,
+            )
             self._l1_transfer = L1Transfer(
                 config, kv_cache_config, engine_id, self._topology.tp_rank
             )

@@ -101,7 +101,13 @@ class L1Reader:
         self._jobs: list[L1Job] = []
         self._new_owners: dict[str, OwnerInfo] = {}
         self._sent_owners: set[tuple[str, str]] = set()
-        self.stats = {"lookups": 0, "planned_blocks": 0, "lookup_errors": 0}
+        self.stats = {
+            "lookups": 0,
+            "matched_blocks": 0,
+            "resolved_blocks": 0,
+            "planned_blocks": 0,
+            "lookup_errors": 0,
+        }
         self._logged_at = time.monotonic()
 
     def bind(self, codec: L1KeyCodec) -> None:
@@ -168,6 +174,7 @@ class L1Reader:
                 run += 1
             if run > best_run:
                 best_node, best_run = node_id, run
+        self.stats["matched_blocks"] += best_run
         if best_node is None or best_run < self._config.min_blocks:
             return None
         endpoint = node_endpoint(best_node)
@@ -179,6 +186,7 @@ class L1Reader:
         )
         if reply is None or not reply.rows:
             return None
+        self.stats["resolved_blocks"] += len(reply.rows)
         if reply.owner is not None:
             with self._owners_lock:
                 self._owners[best_node] = reply.owner
