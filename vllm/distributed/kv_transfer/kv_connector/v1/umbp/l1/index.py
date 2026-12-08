@@ -148,10 +148,12 @@ class MasterPublisher:
                     k for k, present in pending.items() if present and k not in held
                 ]
                 if removed:
-                    client.revoke_external_kv_blocks(removed, hbm)
+                    if not client.revoke_external_kv_blocks(removed, hbm):
+                        raise RuntimeError("the master rejected a revocation")
                     held.difference_update(removed)
                 if added:
-                    client.report_external_kv_blocks(added, hbm)
+                    if not client.report_external_kv_blocks(added, hbm):
+                        raise RuntimeError("the master rejected a report")
                     held.update(added)
                 pending.clear()
             except Exception as exc:
