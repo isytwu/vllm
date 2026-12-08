@@ -10,12 +10,19 @@ from uuid import uuid4
 
 import pytest
 
-from vllm.distributed.kv_transfer.kv_connector.v1.umbp.l1 import index, owner, reader
+from vllm.distributed.kv_transfer.kv_connector.v1.umbp.l1 import (
+    index,
+    owner,
+    reader,
+    transfer,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.l1.config import L1Config
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.l1.keys import L1KeyCodec
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.l1.messages import (
+    L1Job,
     ResolveRequest,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.umbp.l1.tags import TagTable
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.l1.transfer import plan_ranges
 from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
 
@@ -224,3 +231,22 @@ def test_plan_ranges_merges_adjacent_rows_per_layer():
         (2128, 1064, 32),
         (2160, 1144, 16),
     ]
+
+
+def test_same_host_reader_loads_tags_from_the_owner_table():
+    name = f"vllm-umbp-l1-test-{uuid4().hex[:12]}"
+    table = TagTable(name, 8)
+    try:
+        table.set(3, 77)
+        table.set(5, 99)
+        session = transfer._Session(
+            kv=None, tag_table=TagTable(name, 8, readonly=True), tags=None, segments=()
+        )
+        job = L1Job("r", "n", "i", ((0, 3, 0), (0, 5, 1), (0, 6, 2)), (77, 99, 0))
+        io = transfer.L1Transfer.__new__(transfer.L1Transfer)
+        assert io._read_tags(job, session) == [77, 99, 0]
+        # The owner's eviction is visible to the next load.
+        table.clear(3)
+        assert io._read_tags(job, session)[0] == 0
+    finally:
+        table.unlink()

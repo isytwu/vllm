@@ -17,10 +17,13 @@ class Advertisement(msgspec.Struct, frozen=True):
 
     engine: bytes
     kv_memory: bytes
-    # Owners only: the version tag table every rank of the engine shares.
+    # Owners only: the version tag table every rank of the engine shares, as
+    # registered memory and by its /dev/shm name for readers on the same host.
     tag_memory: bytes
     num_blocks: int
     segments: Segments
+    host: str = ""
+    tag_table: str = ""
 
 
 class ResolveRequest(msgspec.Struct):

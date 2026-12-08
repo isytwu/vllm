@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import queue
 import threading
 import time
@@ -165,6 +166,9 @@ class _Endpoint:
 @dataclass
 class _Session:
     kv: Any
+    # The owner's tag table mapped read-only when it is on this host,
+    # otherwise its registered memory, read over RDMA.
+    tag_table: TagTable | None
     tags: Any
     segments: Segments
 
@@ -243,6 +247,8 @@ class L1Transfer:
                 tag_packed,
                 self._cache.num_blocks,
                 self._segments,
+                host=self._config.rdma_host,
+                tag_table=self._tag_table.name if self._tag_table is not None else "",
             )
         )
 
@@ -302,9 +308,18 @@ class L1Transfer:
             ):
                 raise ValueError(f"L1 owner {job.node_id} has a different KV layout")
             assert self._endpoint is not None
+            tag_table = None
+            if advert.tag_table and advert.host == self._config.rdma_host:
+                with contextlib.suppress(FileNotFoundError):
+                    tag_table = TagTable(
+                        advert.tag_table, advert.num_blocks, readonly=True
+                    )
             session = _Session(
                 self._endpoint.remote_memory(advert.engine, advert.kv_memory),
-                self._endpoint.remote_memory(advert.engine, advert.tag_memory),
+                tag_table,
+                None
+                if tag_table is not None
+                else self._endpoint.remote_memory(advert.engine, advert.tag_memory),
                 advert.segments,
             )
             self._sessions[key] = session
@@ -362,6 +377,22 @@ class L1Transfer:
                 )
         return ok
 
+    def _read_tags(self, job: L1Job, session: _Session) -> list[int]:
+        """The rows' tags, read after their data; empty if the read failed."""
+        rows = [row for _, row, _ in job.blocks]
+        if session.tag_table is not None:
+            array = session.tag_table.array
+            return [int(array[row]) for row in rows]
+        assert self._landing is not None
+        self._landing[: len(rows)].zero_()
+        tag_ranges = [
+            (index * TAG_BYTES, row * TAG_BYTES, TAG_BYTES)
+            for index, row in enumerate(rows)
+        ]
+        if not self._read(self._landing_memory, session.tags, tag_ranges):
+            return []
+        return self._landing[: len(rows)].tolist()
+
     def _run(self) -> None:
         torch.accelerator.set_device_index(self._device)
         while True:
@@ -376,17 +407,9 @@ class L1Transfer:
                 session = self._session(job, owner)
                 ranges = plan_ranges(job.blocks, session.segments, self._segments)
                 if self._read(self._kv_memory, session.kv, ranges):
-                    count = len(job.blocks)
-                    tag_ranges = [
-                        (index * TAG_BYTES, row * TAG_BYTES, TAG_BYTES)
-                        for index, (_, row, _) in enumerate(job.blocks)
-                    ]
-                    assert self._landing is not None
-                    self._landing[:count].zero_()
-                    if self._read(self._landing_memory, session.tags, tag_ranges):
-                        tags = self._landing[:count].tolist()
-                        while valid < count and tags[valid] == job.versions[valid]:
-                            valid += 1
+                    tags = self._read_tags(job, session)
+                    while valid < len(tags) and tags[valid] == job.versions[valid]:
+                        valid += 1
             except Exception:
                 logger.warning(
                     "UMBP L1 read failed request=%s", job.request_id, exc_info=True

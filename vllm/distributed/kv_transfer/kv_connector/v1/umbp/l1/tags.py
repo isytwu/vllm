@@ -13,6 +13,8 @@ scheduler writes the table; every worker registers the same pages for RDMA.
   later forward pass, which the scheduler starts only after this store.
 - A reader copies the rows, waits for the copy to complete, then reads their
   tags and keeps a row only if its tag still equals the version it resolved.
+  A reader on the owner's host maps the table read-only and loads the tags; a
+  reader elsewhere reads them over RDMA.
   The tag read is after every data read, so an unchanged tag means the data
   was read before the row was zeroed, hence before it was overwritten.
 
@@ -42,16 +44,24 @@ def tag_table_name(engine_id: str) -> str:
 class TagTable:
     """uint64 per row in /dev/shm; 0 means the row may not be read."""
 
-    def __init__(self, name: str, num_rows: int) -> None:
+    def __init__(self, name: str, num_rows: int, *, readonly: bool = False) -> None:
         self.name = name
         self.num_rows = num_rows
         path = f"/dev/shm/{name}"
-        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            os.ftruncate(fd, num_rows * TAG_BYTES)
-            self._mmap = mmap.mmap(fd, num_rows * TAG_BYTES)
-        finally:
-            os.close(fd)
+        size = num_rows * TAG_BYTES
+        if readonly:
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                self._mmap = mmap.mmap(fd, size, prot=mmap.PROT_READ)
+            finally:
+                os.close(fd)
+        else:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                os.ftruncate(fd, size)
+                self._mmap = mmap.mmap(fd, size)
+            finally:
+                os.close(fd)
         self.array = np.frombuffer(self._mmap, dtype=np.uint64)
 
     def tensor(self) -> torch.Tensor:
