@@ -105,7 +105,9 @@ class _Endpoint:
         )
 
         self._cpp = cpp
-        self.engine = IOEngine(f"umbp-l1-{uuid4().hex}", IOEngineConfig(host=host, port=0))
+        self.engine = IOEngine(
+            f"umbp-l1-{uuid4().hex}", IOEngineConfig(host=host, port=0)
+        )
         self.engine.create_backend(
             BackendType.RDMA,
             RdmaBackendConfig(1, -1, 1, PollCqMode.POLLING, enable_notification=False),
@@ -193,10 +195,18 @@ class L1Transfer:
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self.last_step = -1
-        self.stats = {"read_blocks": 0, "rejected_blocks": 0, "failed_jobs": 0, "read_bytes": 0}
+        self.stats = {
+            "read_blocks": 0,
+            "rejected_blocks": 0,
+            "failed_jobs": 0,
+            "read_bytes": 0,
+        }
 
     def register(self, kv_caches: dict[str, torch.Tensor]) -> None:
-        storages = {t.untyped_storage().data_ptr(): t.untyped_storage() for t in kv_caches.values()}
+        storages = {
+            t.untyped_storage().data_ptr(): t.untyped_storage()
+            for t in kv_caches.values()
+        }
         if len(storages) != 1:
             raise ValueError("UMBP L1 requires one shared device KV allocation")
         storage = next(iter(storages.values()))
@@ -208,17 +218,26 @@ class L1Transfer:
         self._kv_memory, kv_packed = self._endpoint.register(kv)
         tag_packed = b""
         if self._config.owns:
-            self._tag_table = TagTable(tag_table_name(self._engine_id), self._cache.num_blocks)
+            self._tag_table = TagTable(
+                tag_table_name(self._engine_id), self._cache.num_blocks
+            )
             _, tag_packed = self._endpoint.register(self._tag_table.tensor())
         if self._config.reads:
-            self._landing = torch.zeros(MAX_ROWS_PER_JOB, dtype=torch.int64, pin_memory=True)
+            self._landing = torch.zeros(
+                MAX_ROWS_PER_JOB, dtype=torch.int64, pin_memory=True
+            )
             self._landing_memory, _ = self._endpoint.register(self._landing)
             self._device = storage.device
-            self._thread = threading.Thread(target=self._run, daemon=True, name="umbp-l1-read")
+            self._thread = threading.Thread(
+                target=self._run, daemon=True, name="umbp-l1-read"
+            )
             self._thread.start()
         self.advertisement = msgspec.msgpack.encode(
             Advertisement(
-                self._endpoint.describe(), kv_packed, tag_packed, self._cache.num_blocks,
+                self._endpoint.describe(),
+                kv_packed,
+                tag_packed,
+                self._cache.num_blocks,
                 self._segments,
             )
         )
@@ -255,9 +274,12 @@ class L1Transfer:
         key = job.node_id, job.incarnation
         session = self._sessions.get(key)
         if session is None:
-            advert = msgspec.msgpack.decode(owner.adverts[self._tp_rank], type=Advertisement)
+            advert = msgspec.msgpack.decode(
+                owner.adverts[self._tp_rank], type=Advertisement
+            )
             if len(advert.segments) != len(self._segments) or any(
-                len(r) != len(l) for r, l in zip(advert.segments, self._segments)
+                len(theirs) != len(ours)
+                for theirs, ours in zip(advert.segments, self._segments)
             ):
                 raise ValueError(f"L1 owner {job.node_id} has a different KV layout")
             assert self._endpoint is not None
@@ -270,7 +292,9 @@ class L1Transfer:
         return session
 
     @staticmethod
-    def _wait(statuses: list[Any], keep: int, timeout_s: float | None = None) -> bool | None:
+    def _wait(
+        statuses: list[Any], keep: int, timeout_s: float | None = None
+    ) -> bool | None:
         """Wait until at most `keep` posts are pending (True), one failed (False)
         or `timeout_s` passed (None)."""
         deadline = None if timeout_s is None else time.monotonic() + timeout_s
@@ -287,7 +311,9 @@ class L1Transfer:
                 return None
             time.sleep(POLL_S)
 
-    def _read(self, local: Any, remote: Any, ranges: list[tuple[int, int, int]]) -> bool:
+    def _read(
+        self, local: Any, remote: Any, ranges: list[tuple[int, int, int]]
+    ) -> bool:
         assert self._endpoint is not None
         pending: list[Any] = []
         ok = True
@@ -312,7 +338,9 @@ class L1Transfer:
             if result is False:
                 ok = False
             elif result is None:
-                logger.warning("UMBP L1 read still pending after 60 s; keeping its targets")
+                logger.warning(
+                    "UMBP L1 read still pending after 60 s; keeping its targets"
+                )
         return ok
 
     def _run(self) -> None:
@@ -346,7 +374,9 @@ class L1Transfer:
                 if valid == 0 and len(job.blocks):
                     self.stats["failed_jobs"] += 1
             except Exception:
-                logger.warning("UMBP L1 read failed request=%s", job.request_id, exc_info=True)
+                logger.warning(
+                    "UMBP L1 read failed request=%s", job.request_id, exc_info=True
+                )
             self._report(job, valid)
 
     def close(self) -> None:

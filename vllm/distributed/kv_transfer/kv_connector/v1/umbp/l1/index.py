@@ -115,15 +115,19 @@ class MasterPublisher:
             try:
                 if not registered:
                     client.register_self({hbm: (self._capacity, self._capacity)})
-                    revoke_all = getattr(client, "revoke_all_external_kv_blocks_at_tier")
+                    revoke_all = client.revoke_all_external_kv_blocks_at_tier
                     revoke_all(self.node_id, hbm)
                     registered = True
                 if stop or self._stop.is_set():
                     client.revoke_all_external_kv_blocks_at_tier(self.node_id, hbm)
                     client.unregister_self()
                     return
-                removed = [k for k, present in pending.items() if not present and k in held]
-                added = [k for k, present in pending.items() if present and k not in held]
+                removed = [
+                    k for k, present in pending.items() if not present and k in held
+                ]
+                added = [
+                    k for k, present in pending.items() if present and k not in held
+                ]
                 if removed:
                     client.revoke_external_kv_blocks(self.node_id, removed, hbm)
                     held.difference_update(removed)

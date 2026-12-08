@@ -112,7 +112,9 @@ class L1Reader:
             return 0
         first = local_tokens // self._block_size
         # The scheduler must compute at least the final prompt token.
-        last = min(len(request.block_hashes), (request.num_tokens - 1) // self._block_size)
+        last = min(
+            len(request.block_hashes), (request.num_tokens - 1) // self._block_size
+        )
         rid = request.request_id
         pending = self._lookups.get(rid)
         if pending is not None and (
@@ -133,7 +135,9 @@ class L1Reader:
             ]
             self.stats["lookups"] += 1
             future = self._executor.submit(self._find, keys)
-            self._lookups[rid] = _Lookup(request, local_tokens, request.num_tokens, future)
+            self._lookups[rid] = _Lookup(
+                request, local_tokens, request.num_tokens, future
+            )
             return None
         if not pending.future.done():
             return None

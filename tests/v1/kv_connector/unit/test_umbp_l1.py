@@ -63,14 +63,18 @@ def hashed(i: int) -> bytes:
 @pytest.fixture
 def lender(monkeypatch):
     monkeypatch.setattr(owner, "MasterPublisher", FakePublisher)
-    lender = owner.L1Owner(config(), engine_id=uuid4().hex, num_blocks=16, block_bytes=1)
+    lender = owner.L1Owner(
+        config(), engine_id=uuid4().hex, num_blocks=16, block_bytes=1
+    )
     lender.bind(CODEC, [])
     yield lender
     lender.close()
 
 
 def cache(lender, row: int, i: int) -> str:
-    lender.on_cached(Block(row), make_block_hash_with_group_id(hashed(i), 0), num_tokens=None)
+    lender.on_cached(
+        Block(row), make_block_hash_with_group_id(hashed(i), 0), num_tokens=None
+    )
     return CODEC.key(hashed(i), 0)
 
 
@@ -175,13 +179,17 @@ def test_reader_plans_the_longest_owner_run(monkeypatch):
 
             assert endpoint == "127.0.0.1:2" and request.keys == keys[:4]
             # The owner evicted the fourth block meanwhile.
-            return ResolveReply("inc-b", [10, 11, 12], [7, 8, 9], OwnerInfo(node_b, "inc-b", []))
+            return ResolveReply(
+                "inc-b", [10, 11, 12], [7, 8, 9], OwnerInfo(node_b, "inc-b", [])
+            )
 
     monkeypatch.setattr(reader, "MasterLookup", Lookup)
     monkeypatch.setattr(reader, "_ResolveClient", Client)
     plan = reader.L1Reader(config(), block_size=4, group_id=0)
     plan.bind(CODEC)
-    request = Request("r", num_tokens=6 * 4 + 1, block_hashes=[hashed(i) for i in range(6)])
+    request = Request(
+        "r", num_tokens=6 * 4 + 1, block_hashes=[hashed(i) for i in range(6)]
+    )
     assert plan.lookup(request, 0) is None
     deadline = time.monotonic() + 5
     while (tokens := plan.lookup(request, 0)) is None and time.monotonic() < deadline:

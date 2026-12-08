@@ -39,16 +39,16 @@ from .data import (
     UMBPNamespace,
     tp_replicated_group_ids,
 )
-from .runtime import UMBPRuntimeConfig, UMBPRuntimeFactory
-from .scheduler import UMBPStoreConnectorScheduler
-from .stats import UMBPStoreConnectorStats, UMBPStorePromMetrics
-from .worker import UMBPStoreConnectorWorker
 from .l1.config import L1Config
 from .l1.keys import L1KeyCodec
 from .l1.messages import L1StepMetadata
 from .l1.owner import L1Owner
 from .l1.reader import L1Reader
 from .l1.transfer import L1Transfer, cache_segments
+from .runtime import UMBPRuntimeConfig, UMBPRuntimeFactory
+from .scheduler import UMBPStoreConnectorScheduler
+from .stats import UMBPStoreConnectorStats, UMBPStorePromMetrics
+from .worker import UMBPStoreConnectorWorker
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -242,7 +242,9 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             if config.reads:
                 self._l1_reader = L1Reader(config, block_size, group_id=0)
             if config.owns:
-                block_bytes = sum(page for _, _, page in cache_segments(kv_cache_config)[0])
+                block_bytes = sum(
+                    page for _, _, page in cache_segments(kv_cache_config)[0]
+                )
                 self._l1_owner = L1Owner(
                     config, engine_id, kv_cache_config.num_blocks, block_bytes
                 )
@@ -297,7 +299,9 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if self._l1_reader is not None or self._l1_owner is not None:
             self._set_l1_handshake(metadata)
 
-    def _set_l2_handshake(self, metadata: dict[int, KVConnectorHandshakeMetadata]) -> None:
+    def _set_l2_handshake(
+        self, metadata: dict[int, KVConnectorHandshakeMetadata]
+    ) -> None:
         assert self.connector_scheduler is not None
         reports = [
             report
@@ -327,7 +331,9 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             )
         self._bind_scheduler_namespace(UMBPNamespace(namespaces.pop()))
 
-    def _set_l1_handshake(self, metadata: dict[int, KVConnectorHandshakeMetadata]) -> None:
+    def _set_l1_handshake(
+        self, metadata: dict[int, KVConnectorHandshakeMetadata]
+    ) -> None:
         reports = [
             report
             for _, report in sorted(metadata.items())
@@ -335,7 +341,9 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         ]
         namespaces = {report.l1_namespace for report in reports}
         if len(namespaces) != 1 or "" in namespaces:
-            raise ValueError(f"UMBP L1 workers must report one namespace, got {namespaces}")
+            raise ValueError(
+                f"UMBP L1 workers must report one namespace, got {namespaces}"
+            )
         topology = self._topology
         codec = L1KeyCodec(
             namespaces.pop(), topology.pcp_rank, topology.dcp_rank, topology.pp_rank
@@ -387,7 +395,9 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             return
         if from_l1:
             block_ids = blocks.get_block_ids()[0]
-            if not self._l1_reader.allocated(request, list(block_ids), num_external_tokens):
+            if not self._l1_reader.allocated(
+                request, list(block_ids), num_external_tokens
+            ):
                 raise RuntimeError(
                     f"UMBP L1 lost the plan for request {request.request_id}"
                 )
@@ -465,7 +475,10 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def update_connector_output(self, connector_output: Any) -> None:
         if self._l1_owner is not None:
             metadata = connector_output.kv_connector_worker_meta
-            if isinstance(metadata, UMBPConnectorWorkerMetadata) and metadata.l1_step >= 0:
+            if (
+                isinstance(metadata, UMBPConnectorWorkerMetadata)
+                and metadata.l1_step >= 0
+            ):
                 self._l1_owner.step_done(metadata.l1_step)
         if self.connector_scheduler is None:
             return

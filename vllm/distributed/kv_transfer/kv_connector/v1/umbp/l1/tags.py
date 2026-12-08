@@ -22,6 +22,7 @@ offset, so a stale table left by a crashed engine cannot vouch for new rows.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import mmap
 import os
@@ -67,10 +68,8 @@ class TagTable:
         self.array[row] = 0
 
     def unlink(self) -> None:
-        try:
+        with contextlib.suppress(FileNotFoundError):
             os.unlink(f"/dev/shm/{self.name}")
-        except FileNotFoundError:
-            pass
 
 
 class VersionCounter:

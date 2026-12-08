@@ -60,7 +60,9 @@ class L1Owner:
         self._awaiting: deque[tuple[int, dict[int, list[str]]]] = deque()
         self._server = _ResolveServer(self, config.resolve_port)
         self.node_id = owner_node_id(
-            config.node_name, self._incarnation, f"{config.resolve_host}:{self._server.port}"
+            config.node_name,
+            self._incarnation,
+            f"{config.resolve_host}:{self._server.port}",
         )
         self._publisher = MasterPublisher(
             config.master_address,
@@ -70,7 +72,9 @@ class L1Owner:
         )
         self.stats = {"published_blocks": 0, "evicted_blocks": 0, "resolves": 0}
         logger.info(
-            "UMBP L1 owner %s: %d rows, tag table %s", self.node_id, num_blocks,
+            "UMBP L1 owner %s: %d rows, tag table %s",
+            self.node_id,
+            num_blocks,
             self._tags.name,
         )
 
