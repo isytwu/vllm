@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 ROLES = ("reader", "owner", "both")
+STATS_LOG_INTERVAL_S = 60.0
 _FIELDS = {
     "role",
     "master_address",

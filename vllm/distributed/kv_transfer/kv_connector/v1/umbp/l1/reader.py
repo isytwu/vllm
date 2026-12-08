@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -13,7 +14,7 @@ import msgspec
 
 from vllm.logger import init_logger
 
-from .config import L1Config
+from .config import STATS_LOG_INTERVAL_S, L1Config
 from .index import MasterLookup, node_endpoint
 from .keys import L1KeyCodec
 from .messages import L1Job, OwnerInfo, ResolveReply, ResolveRequest
@@ -101,6 +102,7 @@ class L1Reader:
         self._new_owners: dict[str, OwnerInfo] = {}
         self._sent_owners: set[tuple[str, str]] = set()
         self.stats = {"lookups": 0, "planned_blocks": 0, "lookup_errors": 0}
+        self._logged_at = time.monotonic()
 
     def bind(self, codec: L1KeyCodec) -> None:
         self._codec = codec
@@ -225,6 +227,10 @@ class L1Reader:
     def take(self) -> tuple[list[L1Job], dict[str, OwnerInfo]]:
         jobs, owners = self._jobs, self._new_owners
         self._jobs, self._new_owners = [], {}
+        now = time.monotonic()
+        if now - self._logged_at >= STATS_LOG_INTERVAL_S:
+            self._logged_at = now
+            logger.info("UMBP L1 reader: %s", self.stats)
         return jobs, owners
 
     def close(self) -> None:

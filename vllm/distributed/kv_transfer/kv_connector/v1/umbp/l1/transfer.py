@@ -16,6 +16,7 @@ import torch
 
 from vllm.logger import init_logger
 
+from ..stats import UMBPStoreConnectorStats
 from .config import L1Config
 from .messages import Advertisement, L1Job, L1StepMetadata, OwnerInfo, Segments
 from .tags import TAG_BYTES, TagTable, tag_table_name
@@ -201,12 +202,8 @@ class L1Transfer:
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self.last_step = -1
-        self.stats = {
-            "read_blocks": 0,
-            "rejected_blocks": 0,
-            "failed_jobs": 0,
-            "read_bytes": 0,
-        }
+        self._stats = UMBPStoreConnectorStats()
+        self._block_bytes: list[int] = []
 
     def register(self, kv_caches: dict[str, torch.Tensor]) -> None:
         storages = {
@@ -220,6 +217,7 @@ class L1Transfer:
             storage, 0, (storage.nbytes(),), (1,)
         )
         self._segments = cache_segments(self._cache)
+        self._block_bytes = [sum(r[2] for r in group) for group in self._segments]
         self._endpoint = _Endpoint(self._config.rdma_host)
         self._kv_memory, kv_packed = self._endpoint.register(kv)
         tag_packed = b""
@@ -270,10 +268,25 @@ class L1Transfer:
             self._finished, self._invalid = set(), set()
         return finished, invalid
 
+    def take_stats(self) -> UMBPStoreConnectorStats | None:
+        with self._lock:
+            if self._stats.is_empty():
+                return None
+            stats, self._stats = self._stats, UMBPStoreConnectorStats()
+        return stats
+
     def _report(self, job: L1Job, valid: int) -> None:
+        count = len(job.blocks)
         with self._lock:
             self._finished.add(job.request_id)
             self._invalid.update(target for _, _, target in job.blocks[valid:])
+            self._stats.record(
+                "l1_read",
+                submitted=count,
+                completed=valid,
+                failed=count - valid,
+                num_bytes=sum(self._block_bytes[g] for g, _, _ in job.blocks[:valid]),
+            )
 
     # I/O thread
     def _session(self, job: L1Job, owner: OwnerInfo) -> _Session:
@@ -374,11 +387,6 @@ class L1Transfer:
                         tags = self._landing[:count].tolist()
                         while valid < count and tags[valid] == job.versions[valid]:
                             valid += 1
-                        self.stats["read_blocks"] += valid
-                        self.stats["rejected_blocks"] += count - valid
-                        self.stats["read_bytes"] += sum(size for _, _, size in ranges)
-                if valid == 0 and len(job.blocks):
-                    self.stats["failed_jobs"] += 1
             except Exception:
                 logger.warning(
                     "UMBP L1 read failed request=%s", job.request_id, exc_info=True

@@ -628,9 +628,15 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         return meta
 
     def get_kv_connector_stats(self) -> UMBPStoreConnectorStats | None:
-        if self.connector_worker is None:
-            return None
-        return self.connector_worker.get_kv_connector_stats()
+        stats = (
+            self.connector_worker.get_kv_connector_stats()
+            if self.connector_worker is not None
+            else None
+        )
+        l1 = self._l1_transfer.take_stats() if self._l1_transfer is not None else None
+        if l1 is None:
+            return stats
+        return l1 if stats is None else stats.aggregate(l1)
 
     @classmethod
     def build_kv_connector_stats(

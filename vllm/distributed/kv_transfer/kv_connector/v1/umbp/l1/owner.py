@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -16,7 +17,7 @@ import msgspec
 from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_utils import get_block_hash, get_group_id
 
-from .config import L1Config
+from .config import STATS_LOG_INTERVAL_S, L1Config
 from .index import MasterPublisher, owner_node_id
 from .keys import L1KeyCodec
 from .messages import Advertisement, OwnerInfo, ResolveReply, ResolveRequest
@@ -71,6 +72,7 @@ class L1Owner:
             config.publish_interval_s,
         )
         self.stats = {"published_blocks": 0, "evicted_blocks": 0, "resolves": 0}
+        self._logged_at = time.monotonic()
         logger.info(
             "UMBP L1 owner %s: %d rows, tag table %s",
             self.node_id,
@@ -141,6 +143,10 @@ class L1Owner:
         if published:
             self.stats["published_blocks"] += len(published)
             self._publisher.publish(published)
+        now = time.monotonic()
+        if now - self._logged_at >= STATS_LOG_INTERVAL_S:
+            self._logged_at = now
+            logger.info("UMBP L1 owner: %s", self.stats)
 
     def reset(self) -> None:
         with self._lock:
