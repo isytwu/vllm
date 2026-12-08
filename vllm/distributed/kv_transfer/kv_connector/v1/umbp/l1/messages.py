@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Messages between L1 schedulers, their workers and other engines."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import msgspec
+
+# Layer regions of one KV cache group: (byte offset, row stride, page bytes).
+Segments = tuple[tuple[tuple[int, int, int], ...], ...]
+
+
+class Advertisement(msgspec.Struct, frozen=True):
+    """One worker's MoRI-IO registrations, published by its scheduler."""
+
+    engine: bytes
+    kv_memory: bytes
+    # Owners only: the version tag table every rank of the engine shares.
+    tag_memory: bytes
+    num_blocks: int
+    segments: Segments
+
+
+class ResolveRequest(msgspec.Struct):
+    keys: list[str]
+    want_owner: bool = False
+
+
+class OwnerInfo(msgspec.Struct, frozen=True):
+    """What a reader's workers need to read an owner engine, per TP rank."""
+
+    node_id: str
+    incarnation: str
+    adverts: list[Advertisement]
+
+
+class ResolveReply(msgspec.Struct):
+    incarnation: str
+    # Rows and versions of the leading published keys, stopping at the first miss.
+    rows: list[int]
+    versions: list[int]
+    owner: OwnerInfo | None = None
+
+
+@dataclass(frozen=True)
+class L1Job:
+    """Copy owner rows into local blocks for one request, then validate them."""
+
+    request_id: str
+    node_id: str
+    incarnation: str
+    # (cache group, owner row, local block); validated in this order.
+    blocks: tuple[tuple[int, int, int], ...]
+    versions: tuple[int, ...]
+
+
+@dataclass
+class L1StepMetadata:
+    """Scheduler-to-worker L1 state for one engine step."""
+
+    step: int
+    jobs: list[L1Job] = field(default_factory=list)
+    # Owners readers are about to read for the first time, by node id.
+    owners: dict[str, OwnerInfo] = field(default_factory=dict)

@@ -242,13 +242,16 @@ class UMBPNamespace:
         cls,
         vllm_config: Any,
         kv_cache_config: KVCacheConfig,
+        *,
+        include_foreign: bool = True,
     ) -> UMBPNamespace:
         """Derive the namespace from a worker's per-layer KV cache config.
 
         The scheduler holds a single worker's config, so it adopts the
-        namespace its workers report instead.
+        namespace its workers report instead. L1 passes `include_foreign=False`:
+        it shares HBM rows between engines of one layout whatever else they load.
         """
-        if (configured := cls.configured(vllm_config)) is not None:
+        if include_foreign and (configured := cls.configured(vllm_config)) is not None:
             return configured
 
         model_config = vllm_config.model_config
@@ -293,7 +296,7 @@ class UMBPNamespace:
         if speculative is not None:
             # Added only when set, so namespaces without a drafter are unchanged.
             fields["speculative"] = speculative
-        if _engine_may_load_foreign_kv(vllm_config):
+        if include_foreign and _engine_may_load_foreign_kv(vllm_config):
             # Bytes another connector loaded can be stored here too. Keep them
             # out of the namespace that UMBP-only engines restore as canonical
             # KV. Added only when set, so UMBP-only namespaces are unchanged.
@@ -310,6 +313,9 @@ class UMBPHandshakeMetadata(KVConnectorHandshakeMetadata):
 
     namespace: str
     replicated_groups: tuple[int, ...] = ()
+    # L1 mode: this worker's L1 namespace and MoRI-IO registrations.
+    l1_namespace: str = ""
+    l1_advertisement: bytes = b""
 
 
 @dataclass(frozen=True, slots=True)
@@ -941,6 +947,8 @@ class UMBPConnectorMetadata(KVConnectorMetadata):
     )
     preempted_request_ids: set[str] = field(default_factory=set)
     store_event: int = -1
+    # L1 mode: an `l1.messages.L1StepMetadata`.
+    l1: Any = None
 
     def iter_store_plans(self):
         yield from self.store_plans
@@ -970,6 +978,8 @@ class UMBPConnectorWorkerMetadata(KVConnectorWorkerMetadata):
     """Worker completion metadata aggregated across ranks."""
 
     store_events: dict[int, StoreEventResult] = field(default_factory=dict)
+    # L1 mode: the last step this worker processed; aggregates to the minimum.
+    l1_step: int = -1
 
     def aggregate(
         self, other: KVConnectorWorkerMetadata
@@ -978,4 +988,5 @@ class UMBPConnectorWorkerMetadata(KVConnectorWorkerMetadata):
             raise TypeError("cannot aggregate incompatible UMBP worker metadata")
         for event, result in other.store_events.items():
             self.store_events.setdefault(event, StoreEventResult()).merge(result)
+        self.l1_step = min(self.l1_step, other.l1_step)
         return self

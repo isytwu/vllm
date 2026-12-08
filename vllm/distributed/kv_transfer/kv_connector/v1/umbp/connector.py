@@ -43,6 +43,12 @@ from .runtime import UMBPRuntimeConfig, UMBPRuntimeFactory
 from .scheduler import UMBPStoreConnectorScheduler
 from .stats import UMBPStoreConnectorStats, UMBPStorePromMetrics
 from .worker import UMBPStoreConnectorWorker
+from .l1.config import L1Config
+from .l1.keys import L1KeyCodec
+from .l1.messages import L1StepMetadata
+from .l1.owner import L1Owner
+from .l1.reader import L1Reader
+from .l1.transfer import L1Transfer, cache_segments
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -134,7 +140,33 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         kv_cache_config: KVCacheConfig,
     ) -> None:
         super().__init__(vllm_config, role, kv_cache_config)
+        assert vllm_config.kv_transfer_config is not None
+        extra = vllm_config.kv_transfer_config.kv_connector_extra_config
+        self._l1_config = L1Config.from_extra(extra)
+        self._l2_enabled = bool(extra.get("l2", True))
+        if not self._l2_enabled and self._l1_config is None:
+            raise ValueError("UMBP with l2=false needs an l1 configuration")
         topology = RankTopology.from_vllm_config(vllm_config)
+        self._topology = topology
+        self._replicated_groups: frozenset[int] = frozenset()
+        self._store_submitted = False
+        self._kv_cache_events: UMBPStoreKVEvents | None = None
+        self._namespace: UMBPNamespace | None = None
+        self._runtime: Any = None
+        self._dedup_tp_replicated = False
+        self.connector_scheduler: UMBPStoreConnectorScheduler | None = None
+        self.connector_worker: UMBPStoreConnectorWorker | None = None
+        if self._l2_enabled:
+            self._init_l2(vllm_config, role, kv_cache_config)
+        self._init_l1(vllm_config, role, kv_cache_config)
+
+    def _init_l2(
+        self,
+        vllm_config: VllmConfig,
+        role: KVConnectorRole,
+        kv_cache_config: KVCacheConfig,
+    ) -> None:
+        topology = self._topology
         runtime_config = UMBPRuntimeConfig.from_vllm(
             vllm_config
         ).resolve_for_rank_count(topology.rank_count)
@@ -144,18 +176,11 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             )
         runtime = UMBPRuntimeFactory.build(runtime_config)
         self._runtime = runtime
-        self._topology = topology
         # TP-replicated KV (e.g. MLA latents) is identical on every TP rank;
         # a node-shared pool keeps one copy instead of tp_size copies.
         self._dedup_tp_replicated = getattr(
             runtime, "shares_pool_across_ranks", False
         ) and bool(runtime_config.options.get("dedup_tp_replicated_kv", True))
-        self._replicated_groups: frozenset[int] = frozenset()
-        self._store_submitted = False
-        self._kv_cache_events: UMBPStoreKVEvents | None = None
-        self._namespace: UMBPNamespace | None = None
-        self.connector_scheduler: UMBPStoreConnectorScheduler | None = None
-        self.connector_worker: UMBPStoreConnectorWorker | None = None
         if role == KVConnectorRole.SCHEDULER:
             self.connector_scheduler = UMBPStoreConnectorScheduler(
                 vllm_config, kv_cache_config, None, None, topology
@@ -185,6 +210,50 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 ),
             )
 
+    def _init_l1(
+        self,
+        vllm_config: VllmConfig,
+        role: KVConnectorRole,
+        kv_cache_config: KVCacheConfig,
+    ) -> None:
+        self._l1_reader: L1Reader | None = None
+        self._l1_owner: L1Owner | None = None
+        self._l1_transfer: L1Transfer | None = None
+        self._l1_namespace = ""
+        self._l1_step = 0
+        # Requests whose external hit comes from L1 rather than L2.
+        self._l1_chosen: set[str] = set()
+        self._l1_invalid: set[int] = set()
+        config = self._l1_config
+        if config is None:
+            return
+        groups = kv_cache_config.kv_cache_groups
+        if len(groups) != 1:
+            raise NotImplementedError("UMBP L1 supports one KV cache group")
+        if self._topology.pp_size > 1:
+            raise NotImplementedError("UMBP L1 does not support pipeline parallelism")
+        block_size = groups[0].block_size
+        if kv_cache_config.hash_block_size not in (None, block_size):
+            raise NotImplementedError("UMBP L1 needs hash blocks equal to KV blocks")
+        assert vllm_config.kv_transfer_config is not None
+        engine_id = vllm_config.kv_transfer_config.engine_id
+        assert engine_id is not None
+        if role == KVConnectorRole.SCHEDULER:
+            if config.reads:
+                self._l1_reader = L1Reader(config, block_size, group_id=0)
+            if config.owns:
+                block_bytes = sum(page for _, _, page in cache_segments(kv_cache_config)[0])
+                self._l1_owner = L1Owner(
+                    config, engine_id, kv_cache_config.num_blocks, block_bytes
+                )
+        else:
+            self._l1_namespace = UMBPNamespace.from_vllm_config(
+                vllm_config, kv_cache_config, include_foreign=False
+            ).value
+            self._l1_transfer = L1Transfer(
+                config, kv_cache_config, engine_id, self._topology.tp_rank
+            )
+
     def _codec(self, namespace: UMBPNamespace) -> BlockIdentityCodec:
         topology = self._topology
         return BlockIdentityCodec(
@@ -209,17 +278,27 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     def get_handshake_metadata(self) -> UMBPHandshakeMetadata | None:
-        if self.connector_worker is None or self._namespace is None:
+        if self.connector_worker is None and self._l1_transfer is None:
+            return None
+        if self.connector_worker is not None and self._namespace is None:
             return None
         return UMBPHandshakeMetadata(
-            self._namespace.value, tuple(sorted(self._replicated_groups))
+            self._namespace.value if self._namespace is not None else "",
+            tuple(sorted(self._replicated_groups)),
+            self._l1_namespace,
+            self._l1_transfer.advertisement if self._l1_transfer is not None else b"",
         )
 
     def set_xfer_handshake_metadata(
         self, metadata: dict[int, KVConnectorHandshakeMetadata]
     ) -> None:
-        if self.connector_scheduler is None:
-            return
+        if self.connector_scheduler is not None:
+            self._set_l2_handshake(metadata)
+        if self._l1_reader is not None or self._l1_owner is not None:
+            self._set_l1_handshake(metadata)
+
+    def _set_l2_handshake(self, metadata: dict[int, KVConnectorHandshakeMetadata]) -> None:
+        assert self.connector_scheduler is not None
         reports = [
             report
             for report in metadata.values()
@@ -248,13 +327,48 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             )
         self._bind_scheduler_namespace(UMBPNamespace(namespaces.pop()))
 
+    def _set_l1_handshake(self, metadata: dict[int, KVConnectorHandshakeMetadata]) -> None:
+        reports = [
+            report
+            for _, report in sorted(metadata.items())
+            if isinstance(report, UMBPHandshakeMetadata)
+        ]
+        namespaces = {report.l1_namespace for report in reports}
+        if len(namespaces) != 1 or "" in namespaces:
+            raise ValueError(f"UMBP L1 workers must report one namespace, got {namespaces}")
+        topology = self._topology
+        codec = L1KeyCodec(
+            namespaces.pop(), topology.pcp_rank, topology.dcp_rank, topology.pp_rank
+        )
+        if self._l1_reader is not None:
+            self._l1_reader.bind(codec)
+        if self._l1_owner is not None:
+            adverts = [report.l1_advertisement for report in reports]
+            if len(adverts) != topology.tp_size or not all(adverts):
+                raise ValueError("UMBP L1 owner needs every TP rank's registration")
+            self._l1_owner.bind(codec, adverts)
+
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
-        assert self.connector_scheduler is not None
-        return self.connector_scheduler.get_num_new_matched_tokens(
-            request, num_computed_tokens
-        )
+        if self.connector_scheduler is not None:
+            l2_tokens, l2_async = self.connector_scheduler.get_num_new_matched_tokens(
+                request, num_computed_tokens
+            )
+        else:
+            l2_tokens, l2_async = 0, False
+        if self._l1_reader is None:
+            return l2_tokens, l2_async
+        l1_tokens = self._l1_reader.lookup(request, num_computed_tokens)
+        if l2_tokens is None or l1_tokens is None:
+            return None, False
+        # A tie goes to the local DRAM tier.
+        if l1_tokens > l2_tokens:
+            self._l1_chosen.add(request.request_id)
+            return l1_tokens, True
+        self._l1_chosen.discard(request.request_id)
+        self._l1_reader.discard(request.request_id)
+        return l2_tokens, l2_async
 
     def update_state_after_alloc(
         self,
@@ -262,18 +376,36 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         blocks: KVCacheBlocks,
         num_external_tokens: int,
     ) -> None:
-        assert self.connector_scheduler is not None
-        self.connector_scheduler.update_state_after_alloc(
-            request, blocks, num_external_tokens
-        )
+        from_l1 = request.request_id in self._l1_chosen and num_external_tokens > 0
+        self._l1_chosen.discard(request.request_id)
+        if self.connector_scheduler is not None:
+            # L2 still tracks the request's blocks to store them; it loads nothing.
+            self.connector_scheduler.update_state_after_alloc(
+                request, blocks, 0 if from_l1 else num_external_tokens
+            )
+        if self._l1_reader is None:
+            return
+        if from_l1:
+            block_ids = blocks.get_block_ids()[0]
+            if not self._l1_reader.allocated(request, list(block_ids), num_external_tokens):
+                raise RuntimeError(
+                    f"UMBP L1 lost the plan for request {request.request_id}"
+                )
+        else:
+            self._l1_reader.discard(request.request_id)
 
     def bind_gpu_block_pool(self, gpu_block_pool: Any) -> None:
-        assert self.connector_scheduler is not None
-        self.connector_scheduler.bind_gpu_block_pool(gpu_block_pool)
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.bind_gpu_block_pool(gpu_block_pool)
+        if self._l1_owner is not None:
+            if gpu_block_pool.lease_guard is not None:
+                raise RuntimeError("the GPU block pool already has a lease guard")
+            gpu_block_pool.lease_guard = self._l1_owner
 
     def bind_kv_cache_manager(self, kv_cache_manager: Any) -> None:
         super().bind_kv_cache_manager(kv_cache_manager)
-        assert self.connector_scheduler is not None
+        if self.connector_scheduler is None:
+            return
 
         def local_cache_hit(group_id: int, block_hash: bytes) -> bool:
             manager = kv_cache_manager.coordinator.single_type_managers[group_id]
@@ -284,21 +416,38 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
-        assert self.connector_scheduler is not None
-        return self.connector_scheduler.build_connector_meta(scheduler_output)
+        if self.connector_scheduler is not None:
+            meta = self.connector_scheduler.build_connector_meta(scheduler_output)
+        else:
+            meta = UMBPConnectorMetadata()
+        if self._l1_config is not None:
+            step = self._l1_step
+            self._l1_step += 1
+            l1 = L1StepMetadata(step)
+            if self._l1_reader is not None:
+                for request_id in scheduler_output.finished_req_ids:
+                    self._l1_reader.discard(request_id)
+                l1.jobs, l1.owners = self._l1_reader.take()
+            if self._l1_owner is not None:
+                self._l1_owner.end_schedule(step)
+            meta.l1 = l1
+        return meta
 
     def request_finished(
         self, request: Request, block_ids: list[int]
     ) -> tuple[bool, dict[str, Any] | None]:
-        assert self.connector_scheduler is not None
-        return self.connector_scheduler.request_finished(request, (block_ids,))
+        return self.request_finished_all_groups(request, (block_ids,))
 
     def request_finished_all_groups(
         self,
         request: Request,
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
-        assert self.connector_scheduler is not None
+        self._l1_chosen.discard(request.request_id)
+        if self._l1_reader is not None:
+            self._l1_reader.discard(request.request_id)
+        if self.connector_scheduler is None:
+            return False, None
         return self.connector_scheduler.request_finished(request, block_ids)
 
     def register_finished_partial_tail(
@@ -307,13 +456,19 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         block_ids: tuple[list[int], ...],
         partial_tail_offloads: list[tuple[int, int, int]],
     ) -> bool:
-        assert self.connector_scheduler is not None
+        if self.connector_scheduler is None:
+            return False
         return self.connector_scheduler.register_finished_partial_tail(
             request, block_ids, partial_tail_offloads
         )
 
     def update_connector_output(self, connector_output: Any) -> None:
-        assert self.connector_scheduler is not None
+        if self._l1_owner is not None:
+            metadata = connector_output.kv_connector_worker_meta
+            if isinstance(metadata, UMBPConnectorWorkerMetadata) and metadata.l1_step >= 0:
+                self._l1_owner.step_done(metadata.l1_step)
+        if self.connector_scheduler is None:
+            return
         events = connector_output.kv_cache_events
         if isinstance(events, UMBPStoreKVEvents):
             worker_events = events.get_all_events()
@@ -340,7 +495,8 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             self._kv_cache_events = None
 
     def has_pending_push_work(self) -> bool:
-        assert self.connector_scheduler is not None
+        if self.connector_scheduler is None:
+            return False
         return self.connector_scheduler.has_pending_push_work()
 
     def reset_cache(self) -> bool | None:
@@ -349,8 +505,10 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         return self.connector_scheduler.reset_store()
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
-        assert self.connector_worker is not None
-        self.connector_worker.register_kv_caches(kv_caches)
+        if self.connector_worker is not None:
+            self.connector_worker.register_kv_caches(kv_caches)
+        if self._l1_transfer is not None:
+            self._l1_transfer.register(kv_caches)
 
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         super().bind_connector_metadata(connector_metadata)
@@ -363,20 +521,23 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         super().clear_connector_metadata()
 
     def handle_preemptions(self, kv_connector_metadata: KVConnectorMetadata) -> None:
-        assert self.connector_worker is not None
+        if self.connector_worker is None:
+            return
         assert isinstance(kv_connector_metadata, UMBPConnectorMetadata)
         self.connector_worker.handle_preemptions(kv_connector_metadata)
 
     def start_load_kv(self, forward_context: ForwardContext, **kwargs: Any) -> None:
         del kwargs
-        assert self.connector_worker is not None
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, UMBPConnectorMetadata)
-        self.connector_worker.start_load_kv(forward_context, metadata)
+        if self.connector_worker is not None:
+            self.connector_worker.start_load_kv(forward_context, metadata)
+        if self._l1_transfer is not None and metadata.l1 is not None:
+            self._l1_transfer.submit(metadata.l1)
 
     def wait_for_layer_load(self, layer_name: str) -> None:
-        assert self.connector_worker is not None
-        self.connector_worker.wait_for_layer_load(layer_name)
+        if self.connector_worker is not None:
+            self.connector_worker.wait_for_layer_load(layer_name)
 
     def save_kv_layer(
         self,
@@ -389,41 +550,69 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         return
 
     def wait_for_save(self) -> None:
-        if self._store_submitted:
+        if self._store_submitted or self.connector_worker is None:
             return
-        assert self.connector_worker is not None
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, UMBPConnectorMetadata)
         self.connector_worker.enqueue_stores(metadata)
         self.connector_worker.wait_for_save()
         self._store_submitted = True
 
+    def _take_l1_results(self) -> set[str]:
+        if self._l1_transfer is None:
+            return set()
+        finished, invalid = self._l1_transfer.take_results()
+        # Reported with this step's finished receives, never after them.
+        self._l1_invalid |= invalid
+        return finished
+
     def get_finished(
         self, finished_req_ids: set[str]
     ) -> tuple[set[str] | None, set[str] | None]:
-        assert self.connector_worker is not None
-        return self.connector_worker.get_finished(finished_req_ids)
+        sending, recving = (
+            self.connector_worker.get_finished(finished_req_ids)
+            if self.connector_worker is not None
+            else (None, None)
+        )
+        l1_finished = self._take_l1_results()
+        if l1_finished:
+            recving = set(recving or ()) | l1_finished
+        return sending, recving
 
     def get_transfer_results(
         self, finished_req_ids: set[str]
     ) -> KVConnectorTransferResults:
-        assert self.connector_worker is not None
-        finished_sending, finished_recving = self.connector_worker.get_finished(
-            finished_req_ids
-        )
+        finished_sending, finished_recving = self.get_finished(finished_req_ids)
         return KVConnectorTransferResults(
             finished_sending=set(finished_sending or ()),
             finished_recving=set(finished_recving or ()),
-            failed_recving=self.connector_worker.get_failed_recving(),
+            failed_recving=(
+                self.connector_worker.get_failed_recving()
+                if self.connector_worker is not None
+                else set()
+            ),
         )
 
     def get_block_ids_with_load_errors(self) -> set[int]:
-        assert self.connector_worker is not None
-        return self.connector_worker.get_block_ids_with_load_errors()
+        invalid = (
+            self.connector_worker.get_block_ids_with_load_errors()
+            if self.connector_worker is not None
+            else set()
+        )
+        if self._l1_invalid:
+            invalid = set(invalid) | self._l1_invalid
+            self._l1_invalid = set()
+        return invalid
 
     def build_connector_worker_meta(self) -> UMBPConnectorWorkerMetadata:
-        assert self.connector_worker is not None
-        return self.connector_worker.build_connector_worker_meta()
+        meta = (
+            self.connector_worker.build_connector_worker_meta()
+            if self.connector_worker is not None
+            else UMBPConnectorWorkerMetadata()
+        )
+        if self._l1_transfer is not None:
+            meta.l1_step = self._l1_transfer.last_step
+        return meta
 
     def get_kv_connector_stats(self) -> UMBPStoreConnectorStats | None:
         if self.connector_worker is None:
@@ -452,7 +641,8 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     def get_kv_connector_kv_cache_events(self) -> UMBPStoreKVEvents | None:
-        assert self.connector_worker is not None
+        if self.connector_worker is None:
+            return None
         events = self.connector_worker.get_kv_events()
         if not self.connector_worker.enable_kv_cache_events:
             return None
@@ -464,3 +654,6 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             self.connector_scheduler.close()
         if self.connector_worker is not None:
             self.connector_worker.close()
+        for part in (self._l1_reader, self._l1_owner, self._l1_transfer):
+            if part is not None:
+                part.close()
