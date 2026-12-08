@@ -109,6 +109,7 @@ class L1Reader:
             "lookup_errors": 0,
         }
         self._logged_at = time.monotonic()
+        self._warned_at = 0.0
 
     def bind(self, codec: L1KeyCodec) -> None:
         self._codec = codec
@@ -154,7 +155,10 @@ class L1Reader:
             found = pending.future.result()
         except Exception as exc:
             self.stats["lookup_errors"] += 1
-            logger.debug("UMBP L1 lookup failed request=%s: %s", rid, exc)
+            now = time.monotonic()
+            if now - self._warned_at >= 60:
+                self._warned_at = now
+                logger.warning("UMBP L1 lookup failed request=%s: %r", rid, exc)
             found = None
         if found is None or len(found.rows) < self._config.min_blocks:
             self._plans.pop(rid, None)
