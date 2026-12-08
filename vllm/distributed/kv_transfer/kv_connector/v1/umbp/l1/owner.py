@@ -43,7 +43,6 @@ class L1Owner:
         config: L1Config,
         engine_id: str,
         num_blocks: int,
-        block_bytes: int,
     ) -> None:
         self._incarnation = uuid4().hex[:16]
         self._tags = TagTable(tag_table_name(engine_id), num_blocks)
@@ -66,10 +65,7 @@ class L1Owner:
             f"{config.resolve_host}:{self._server.port}",
         )
         self._publisher = MasterPublisher(
-            config.master_address,
-            self.node_id,
-            num_blocks * block_bytes,
-            config.publish_interval_s,
+            config.master_address, self.node_id, config.publish_interval_s
         )
         self.stats = {"published_blocks": 0, "evicted_blocks": 0, "resolves": 0}
         self._logged_at = time.monotonic()

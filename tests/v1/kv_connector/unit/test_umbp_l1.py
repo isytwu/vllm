@@ -63,9 +63,7 @@ def hashed(i: int) -> bytes:
 @pytest.fixture
 def lender(monkeypatch):
     monkeypatch.setattr(owner, "MasterPublisher", FakePublisher)
-    lender = owner.L1Owner(
-        config(), engine_id=uuid4().hex, num_blocks=16, block_bytes=1
-    )
+    lender = owner.L1Owner(config(), engine_id=uuid4().hex, num_blocks=16)
     lender.bind(CODEC, [])
     yield lender
     lender.close()

@@ -45,7 +45,7 @@ from .l1.keys import L1KeyCodec
 from .l1.messages import L1StepMetadata
 from .l1.owner import L1Owner
 from .l1.reader import L1Reader
-from .l1.transfer import L1Transfer, cache_segments
+from .l1.transfer import L1Transfer
 from .runtime import UMBPRuntimeConfig, UMBPRuntimeFactory
 from .scheduler import UMBPStoreConnectorScheduler
 from .stats import UMBPStoreConnectorStats, UMBPStorePromMetrics
@@ -245,12 +245,7 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             if config.reads:
                 self._l1_reader = L1Reader(config, block_size, group_id=0)
             if config.owns:
-                block_bytes = sum(
-                    page for _, _, page in cache_segments(kv_cache_config)[0]
-                )
-                self._l1_owner = L1Owner(
-                    config, engine_id, kv_cache_config.num_blocks, block_bytes
-                )
+                self._l1_owner = L1Owner(config, engine_id, kv_cache_config.num_blocks)
         else:
             self._l1_namespace = UMBPNamespace.from_vllm_config(
                 vllm_config, kv_cache_config, include_foreign=False

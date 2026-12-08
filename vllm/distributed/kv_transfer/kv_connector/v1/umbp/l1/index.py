@@ -7,12 +7,15 @@ from __future__ import annotations
 import queue
 import threading
 import time
+from typing import Any
 
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
 _NODE_PREFIX = "vllm-l1/"
+# The owner's UMBP client brings a DRAM tier that L1 never uses.
+_OWNER_DRAM_BYTES = 64 << 20
 
 
 def owner_node_id(name: str, incarnation: str, endpoint: str) -> str:
@@ -49,6 +52,35 @@ class MasterLookup:
         return found
 
 
+def _owner_client(address: str, node_id: str) -> Any:
+    """A distributed UMBP client registered as `node_id`.
+
+    The master rejects reports from a node whose heartbeats stopped, and
+    UMBPMasterClient cannot send any; this client's do, so a dead owner's
+    blocks also expire from the index.
+    """
+    from mori import cpp
+
+    endpoint = node_endpoint(node_id)
+    assert endpoint is not None
+    config = cpp.UMBPConfig()
+    config.dram.capacity_bytes = _OWNER_DRAM_BYTES
+    config.ssd.enabled = False
+    master = cpp.UMBPMasterClientConfig()
+    master.master_address = address
+    master.node_id = node_id
+    master.node_address = endpoint
+    master.auto_heartbeat = True
+    io_engine = cpp.UMBPIoEngineConfig()
+    io_engine.host = endpoint.rpartition(":")[0]
+    io_engine.port = 0
+    distributed = cpp.UMBPDistributedConfig()
+    distributed.master_config = master
+    distributed.io_engine = io_engine
+    config.distributed = distributed
+    return cpp.UMBPClient(config)
+
+
 class MasterPublisher:
     """Owner-side reports and revocations from one background thread.
 
@@ -57,16 +89,9 @@ class MasterPublisher:
     failed RPC keeps its changes for the next interval.
     """
 
-    def __init__(
-        self,
-        address: str,
-        node_id: str,
-        capacity_bytes: int,
-        interval_s: float,
-    ) -> None:
+    def __init__(self, address: str, node_id: str, interval_s: float) -> None:
         self.node_id = node_id
         self._address = address
-        self._capacity = capacity_bytes
         self._interval = interval_s
         self._queue: queue.SimpleQueue[tuple[bool, list[str]] | None] = (
             queue.SimpleQueue()
@@ -91,10 +116,8 @@ class MasterPublisher:
         self._thread.join(timeout=5)
 
     def _run(self) -> None:
-        client_type, tier = _master_types()
-        client = client_type(self._address, self.node_id, self.node_id)
-        hbm = tier.HBM
-        registered = False
+        hbm = _master_types()[1].HBM
+        client = None
         held: set[str] = set()
         pending: dict[str, bool] = {}
         last_error = 0.0
@@ -113,14 +136,10 @@ class MasterPublisher:
                 for key in keys:
                     pending[key] = present
             try:
-                if not registered:
-                    client.register_self({hbm: (self._capacity, self._capacity)})
-                    revoke_all = client.revoke_all_external_kv_blocks_at_tier
-                    revoke_all(self.node_id, hbm)
-                    registered = True
+                if client is None:
+                    client = _owner_client(self._address, self.node_id)
                 if stop or self._stop.is_set():
-                    client.revoke_all_external_kv_blocks_at_tier(self.node_id, hbm)
-                    client.unregister_self()
+                    client.revoke_all_external_kv_blocks_at_tier(hbm)
                     return
                 removed = [
                     k for k, present in pending.items() if not present and k in held
@@ -129,10 +148,10 @@ class MasterPublisher:
                     k for k, present in pending.items() if present and k not in held
                 ]
                 if removed:
-                    client.revoke_external_kv_blocks(self.node_id, removed, hbm)
+                    client.revoke_external_kv_blocks(removed, hbm)
                     held.difference_update(removed)
                 if added:
-                    client.report_external_kv_blocks(self.node_id, added, hbm)
+                    client.report_external_kv_blocks(added, hbm)
                     held.update(added)
                 pending.clear()
             except Exception as exc:
