@@ -291,6 +291,16 @@ def test_pool_reads_use_the_pool_layout():
     ]
     # An owner without a pool cannot serve slots.
     assert io._reads(((0, 9, 4),), session(segments=hbm)) is None
+    assert transfer.copy_runs(hbm, pool) == [(0, 0, 16, 16), (1000, 64, 16, 16)]
+
+
+def test_pool_keeps_a_block_outermost_layout_packed():
+    # Two layers packed in a 48-byte block (16 + 24, then padding).
+    hbm = (((0, 48, 16), (16, 48, 24)),)
+    pool = transfer.pool_segments(hbm, num_slots=4)
+    assert pool == hbm
+    # One copy per block, padding included.
+    assert transfer.copy_runs(hbm, pool) == [(0, 0, 48, 48)]
 
 
 def test_copied_step_waits_for_every_earlier_copy():

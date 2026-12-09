@@ -47,7 +47,7 @@ from .l1.keys import L1KeyCodec
 from .l1.messages import Advertisement, L1StepMetadata
 from .l1.owner import L1Owner
 from .l1.reader import L1Reader
-from .l1.transfer import L1Transfer, block_bytes
+from .l1.transfer import L1Transfer, pool_slot_bytes
 from .runtime import UMBPRuntimeConfig, UMBPRuntimeFactory
 from .scheduler import UMBPStoreConnectorScheduler
 from .stats import UMBPStoreConnectorStats, UMBPStorePromMetrics
@@ -256,7 +256,7 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
                     engine_id,
                     kv_cache_config.num_blocks,
                     config.pool_slots(
-                        block_bytes(kv_cache_config), self._topology.tp_size
+                        pool_slot_bytes(kv_cache_config), self._topology.tp_size
                     ),
                 )
         else:

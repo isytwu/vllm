@@ -6,7 +6,6 @@ and owners' copies of evicted rows into their host pool."""
 from __future__ import annotations
 
 import contextlib
-import mmap
 import queue
 import threading
 import time
@@ -16,7 +15,6 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import msgspec
-import numpy as np
 import torch
 
 from vllm.logger import init_logger
@@ -38,27 +36,52 @@ MAX_RANGE_BYTES = 16 << 20
 # Tags one landing buffer holds: the longest prefix a single job can read.
 MAX_ROWS_PER_JOB = 1 << 15
 POLL_S = 1e-4
-# Host pool pinning granularity.
-PIN_CHUNK_BYTES = 4 << 30
 
 
-def block_bytes(cache: KVCacheConfig) -> int:
-    """One rank's bytes per block of the L1 cache group."""
-    return sum(size for _, _, size in cache_segments(cache)[0])
+def _block_outermost(group: tuple[tuple[int, int, int], ...]) -> bool:
+    """Whether every layer's page of a block sits inside one packed stride."""
+    strides = {stride for _, stride, _ in group}
+    return len(strides) == 1 and all(
+        offset + size <= stride for offset, stride, size in group
+    )
 
 
 def pool_segments(segments: Segments, num_slots: int) -> Segments:
-    """Host pool layout: each layer's pages of all slots side by side, so
-    adjacent slots read into adjacent blocks merge like HBM rows do."""
+    """The host pool mirrors the HBM layout with `num_slots` blocks: a packed
+    block per slot, or each layer's pages of all slots side by side. Strides
+    match the HBM ones, so a copy moves whole strides and reads merge alike."""
     result: list[tuple[tuple[int, int, int], ...]] = []
     for group in segments:
+        if _block_outermost(group):
+            result.append(group)
+            continue
         regions: list[tuple[int, int, int]] = []
         offset = 0
-        for _, _, size in group:
-            regions.append((offset, size, size))
-            offset += num_slots * size
+        for _, stride, size in group:
+            regions.append((offset, stride, size))
+            offset += num_slots * stride
         result.append(tuple(regions))
     return tuple(result)
+
+
+def copy_runs(
+    segments: Segments, pool: Segments
+) -> list[tuple[int, int, int, int]]:
+    """(HBM offset, pool offset, stride, region bytes per slot) per copy run of
+    group 0: one packed block, or one run per layer."""
+    group, pool_group = segments[0], pool[0]
+    if _block_outermost(group):
+        return [(0, 0, group[0][1], group[0][1])]
+    return [
+        (offset, pool_offset, stride, stride)
+        for (offset, stride, _), (pool_offset, _, _) in zip(group, pool_group)
+    ]
+
+
+def pool_slot_bytes(cache: KVCacheConfig) -> int:
+    """One rank's host pool bytes per slot."""
+    segments = cache_segments(cache)
+    return sum(run[3] for run in copy_runs(segments, pool_segments(segments, 1)))
 
 
 def cache_segments(cache: KVCacheConfig) -> Segments:
@@ -263,11 +286,11 @@ class L1Transfer:
         self._landing: torch.Tensor | None = None
         self._landing_memory: Any = None
         # Owners' host pool and the step and completion of each copy into it.
-        self._pool_buffer: mmap.mmap | None = None
         self._pool: torch.Tensor | None = None
         self._pool_segments: Segments = ()
         self._num_slots = 0
         self._copy_stream: torch.cuda.Stream | None = None
+        self._copy_params: Any = None
         self._copies: deque[tuple[int, torch.cuda.Event]] = deque()
         self._sessions: dict[tuple[str, str], _Session] = {}
         self._owners: dict[str, OwnerInfo] = {}
@@ -305,7 +328,7 @@ class L1Transfer:
         tag_packed = pool_packed = b""
         if self._config.owns:
             self._num_slots = self._config.pool_slots(
-                self._block_bytes[0], self._tp_size
+                pool_slot_bytes(self._cache), self._tp_size
             )
             self._tag_table = TagTable(
                 tag_table_name(self._engine_id),
@@ -340,30 +363,48 @@ class L1Transfer:
         )
 
     def _create_pool(self, device: torch.device) -> bytes:
-        from vllm.v1.kv_offload.cpu.host_register import host_register
+        from vllm.utils.host_memory import host_registration_ranges, pin_tensor
+        from vllm.v1.simple_kv_offload import cuda_mem_ops
+        from vllm.v1.simple_kv_offload.host_buffer import alloc_host_buffer
 
-        assert self._endpoint is not None
-        size = self._num_slots * self._block_bytes[0]
+        assert self._endpoint is not None and self._kv is not None
         start = time.monotonic()
-        self._pool_buffer = mmap.mmap(
-            -1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
-        )
-        with contextlib.suppress(AttributeError, OSError):
-            self._pool_buffer.madvise(mmap.MADV_HUGEPAGE)
-        self._pool = torch.frombuffer(self._pool_buffer, dtype=torch.uint8)
-        base = self._pool.data_ptr()
-        # Pinned for full-speed copies from the GPU; pageable still works.
-        for offset in range(0, size, PIN_CHUNK_BYTES):
-            if not host_register(base + offset, min(PIN_CHUNK_BYTES, size - offset)):
-                break
         self._pool_segments = pool_segments(self._segments, self._num_slots)
+        runs = copy_runs(self._segments, self._pool_segments)
+        regions = [self._num_slots * run[3] for run in runs]
+        self._pool = alloc_host_buffer(sum(regions))
+        # Batched copies reject a range that spans two registrations, so the
+        # registrations split the pool between slots.
+        for begin, end in host_registration_ranges(
+            regions, self._num_slots, self._pool.nbytes
+        ):
+            pin_tensor(self._pool[begin:end])
         _, packed = self._endpoint.register(self._pool)
         self._copy_stream = torch.cuda.Stream(device)
+        # SimpleCPUOffload's batch copies: on HIP 7.16 they stay on the SDMA
+        # engines instead of running as a blit kernel next to the forward.
+        self._copy_params = cuda_mem_ops.build_params(
+            {
+                f"run{i}": torch.as_strided(
+                    self._kv, (self._cache.num_blocks, stride), (stride, 1), offset
+                )
+                for i, (offset, _, stride, _) in enumerate(runs)
+            },
+            {
+                f"run{i}": torch.as_strided(
+                    self._pool, (self._num_slots, stride), (stride, 1), pool_offset
+                )
+                for i, (_, pool_offset, stride, _) in enumerate(runs)
+            },
+            self._copy_stream,
+        )
         logger.info(
-            "UMBP L1 rank %d: host pool of %d slots, %.1f GB, ready in %.1f s",
+            "UMBP L1 rank %d: host pool of %d slots, %.1f GB, %d copy runs, "
+            "ready in %.1f s",
             self._tp_rank,
             self._num_slots,
-            size / 1e9,
+            self._pool.nbytes / 1e9,
+            len(runs),
             time.monotonic() - start,
         )
         return packed
@@ -389,27 +430,19 @@ class L1Transfer:
 
     def _copy_to_pool(self, step: int, writebacks: list[tuple[int, int]]) -> None:
         """Copy withheld rows into their slots on the copy stream. The rows hold
-        published KV, so no write to them is pending, and the scheduler hands
-        them out again only after `copied_step` covers this step."""
-        from vllm import _custom_ops as ops
+        published KV, so no write to them is pending (the copy may read them
+        early), and the scheduler hands them out again only after
+        `copied_step` covers this step."""
+        from vllm.v1.simple_kv_offload import cuda_mem_ops
 
-        assert self._kv is not None and self._pool is not None
-        rows = np.array([row for row, _ in writebacks], dtype=np.int64)
-        slots = np.array([slot for _, slot in writebacks], dtype=np.int64)
-        hbm = np.array(self._segments[0], dtype=np.int64)
-        pool = np.array(self._pool_segments[0], dtype=np.int64)
-        src = self._kv.data_ptr() + hbm[:, 0] + rows[:, None] * hbm[:, 1]
-        dst = self._pool.data_ptr() + pool[:, 0] + slots[:, None] * pool[:, 1]
-        sizes = np.broadcast_to(hbm[:, 2], src.shape)
         assert self._copy_stream is not None
+        cuda_mem_ops.copy_blocks(
+            [row for row, _ in writebacks],
+            [slot for _, slot in writebacks],
+            self._copy_params,
+        )
         done = torch.cuda.Event()
-        with torch.cuda.stream(self._copy_stream):
-            ops.swap_blocks_batch(
-                torch.from_numpy(src.reshape(-1)),
-                torch.from_numpy(dst.reshape(-1)),
-                torch.from_numpy(np.ascontiguousarray(sizes).reshape(-1)),
-            )
-            done.record(self._copy_stream)
+        done.record(self._copy_stream)
         self._copies.append((step, done))
         with self._lock:
             self._stats.record(
