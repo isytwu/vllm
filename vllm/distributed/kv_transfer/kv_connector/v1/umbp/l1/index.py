@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import queue
+import socket
 import threading
 import time
 from typing import Any
@@ -28,6 +29,17 @@ def node_endpoint(node_id: str) -> str | None:
     return endpoint if sep and head.startswith(_NODE_PREFIX) else None
 
 
+def _reachable(address: str, timeout_s: float = 0.5) -> bool:
+    """Whether the master accepts connections; MoRI's clients are only built
+    once it does, since the master may start after the engines."""
+    host, _, port = address.rpartition(":")
+    try:
+        socket.create_connection((host, int(port)), timeout=timeout_s).close()
+    except OSError:
+        return False
+    return True
+
+
 def _master_types():
     from mori.cpp import UMBPMasterClient, UMBPTierType
 
@@ -38,13 +50,17 @@ class MasterLookup:
     """Reader-side matching. The client is not shared across threads."""
 
     def __init__(self, address: str) -> None:
-        client, tier = _master_types()
-        self._client = client(address)
-        self._hbm = tier.HBM
+        self._address = address
+        self._client: Any = None
+        self._hbm = _master_types()[1].HBM
 
     def match(self, keys: list[str]) -> dict[str, set[str]]:
         """HBM keys each L1 owner holds, by owner node id."""
         found: dict[str, set[str]] = {}
+        if self._client is None:
+            if not _reachable(self._address):
+                return found
+            self._client = _master_types()[0](self._address)
         for match in self._client.match_external_kv(keys):
             hashes = match.hashes_by_tier.get(self._hbm)
             if hashes and node_endpoint(match.node_id) is not None:
@@ -137,6 +153,8 @@ class MasterPublisher:
                     pending[key] = present
             try:
                 if client is None:
+                    if not _reachable(self._address):
+                        raise ConnectionError(f"UMBP master {self._address} is down")
                     client = _owner_client(self._address, self.node_id)
                 if stop or self._stop.is_set():
                     client.revoke_all_external_kv_blocks_at_tier(hbm)

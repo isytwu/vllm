@@ -21,6 +21,7 @@ _FIELDS = {
     "min_blocks",
     "publish_interval_s",
     "resolve_timeout_s",
+    "xgmi",
 }
 
 
@@ -45,6 +46,9 @@ class L1Config:
     min_blocks: int = 1
     publish_interval_s: float = 0.05
     resolve_timeout_s: float = 2.0
+    # Read device memory of same-host peers over XGMI. Needs every engine to
+    # see all GPUs with the same numbering and to share one PID namespace.
+    xgmi: bool = False
 
     @property
     def reads(self) -> bool:
@@ -81,6 +85,7 @@ class L1Config:
             min_blocks=int(raw.get("min_blocks", 1)),
             publish_interval_s=float(raw.get("publish_interval_s", 0.05)),
             resolve_timeout_s=float(raw.get("resolve_timeout_s", 2.0)),
+            xgmi=bool(raw.get("xgmi", False)),
         )
         if config.min_blocks < 1:
             raise ValueError("l1.min_blocks must be positive")

@@ -91,13 +91,10 @@ def plan_ranges(
 
 
 class _Endpoint:
-    """One MoRI-IO engine and the memory it registered: device memory of a
-    peer on the same host is read over XGMI, everything else over RDMA."""
+    """One MoRI-IO engine and the memory it registered, read over RDMA and,
+    with `xgmi`, over XGMI for device memory of a peer on the same host."""
 
-    def __init__(self, host: str) -> None:
-        # MoRI does not add XGMI by itself for a peer in another process. XGMI
-        # between processes needs every GPU visible with the same numbering and
-        # a shared PID namespace.
+    def __init__(self, host: str, xgmi: bool) -> None:
         from mori import cpp
         from mori.io import (
             BackendType,
@@ -112,10 +109,12 @@ class _Endpoint:
         self.engine = IOEngine(
             f"umbp-l1-{uuid4().hex}", IOEngineConfig(host=host, port=0)
         )
-        try:
-            self.engine.create_backend(BackendType.XGMI, XgmiBackendConfig())
-        except Exception:
-            logger.warning("UMBP L1: no XGMI backend, peers are read over RDMA")
+        if xgmi:
+            # MoRI does not add XGMI by itself for a peer in another process.
+            try:
+                self.engine.create_backend(BackendType.XGMI, XgmiBackendConfig())
+            except Exception:
+                logger.warning("UMBP L1: no XGMI backend, peers are read over RDMA")
         self.engine.create_backend(
             BackendType.RDMA,
             RdmaBackendConfig(1, -1, 1, PollCqMode.POLLING, enable_notification=False),
@@ -223,7 +222,7 @@ class L1Transfer:
         )
         self._segments = cache_segments(self._cache)
         self._block_bytes = [sum(r[2] for r in group) for group in self._segments]
-        self._endpoint = _Endpoint(self._config.rdma_host)
+        self._endpoint = _Endpoint(self._config.rdma_host, self._config.xgmi)
         self._kv_memory, kv_packed = self._endpoint.register(kv)
         tag_packed = b""
         if self._config.owns:
