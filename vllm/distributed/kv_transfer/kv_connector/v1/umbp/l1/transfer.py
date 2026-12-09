@@ -208,6 +208,7 @@ class L1Transfer:
         self.last_step = -1
         self._stats = UMBPStoreConnectorStats()
         self._block_bytes: list[int] = []
+        self._warned_at = 0.0
 
     def register(self, kv_caches: dict[str, torch.Tensor]) -> None:
         storages = {
@@ -377,6 +378,12 @@ class L1Transfer:
                 )
         return ok
 
+    def _warn(self, message: str, *args: Any) -> None:
+        now = time.monotonic()
+        if now - self._warned_at >= 60:
+            self._warned_at = now
+            logger.warning(message, *args)
+
     def _read_tags(self, job: L1Job, session: _Session) -> list[int]:
         """The rows' tags, read after their data; empty if the read failed."""
         rows = [row for _, row, _ in job.blocks]
@@ -410,6 +417,20 @@ class L1Transfer:
                     tags = self._read_tags(job, session)
                     while valid < len(tags) and tags[valid] == job.versions[valid]:
                         valid += 1
+                    if valid < len(job.blocks):
+                        self._warn(
+                            "UMBP L1 kept %d of %d blocks from %s (%s)",
+                            valid,
+                            len(job.blocks),
+                            job.node_id,
+                            "rows reused" if tags else "tag read failed",
+                        )
+                else:
+                    self._warn(
+                        "UMBP L1 read of %d blocks from %s failed",
+                        len(job.blocks),
+                        job.node_id,
+                    )
             except Exception:
                 logger.warning(
                     "UMBP L1 read failed request=%s", job.request_id, exc_info=True
