@@ -74,7 +74,8 @@ class L1Owner:
         # Scheduler thread only.
         self._free_slots = list(range(num_slots - 1, -1, -1))
         # Bounds the rows away from the block pool: allocation reserves them.
-        self._max_withheld = max(256, num_blocks // 64) if num_slots else 0
+        # One long prompt handed to a decode evicts hundreds of rows at once.
+        self._max_withheld = max(256, num_blocks // 8) if num_slots else 0
         self._withheld: dict[int, tuple[KVCacheBlock, int, list[str]]] = {}
         self._writebacks: list[tuple[int, int]] = []
         self._copying: deque[tuple[int, list[int]]] = deque()

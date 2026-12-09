@@ -33,8 +33,11 @@ logger = init_logger(__name__)
 
 # Ranges per BatchRead call, calls in flight, bytes per range.
 MAX_RANGES_PER_POST = 256
-MAX_POSTS_IN_FLIGHT = 8
+MAX_POSTS_IN_FLIGHT = 16
 MAX_RANGE_BYTES = 16 << 20
+# A block is one ~25 KB range per layer; one QP reads such ranges at about a
+# third of what several do (MoRI-IO's Thor2 read table).
+QPS_PER_TRANSFER = 4
 # Tags one landing buffer holds: the longest prefix a single job can read.
 MAX_ROWS_PER_JOB = 1 << 15
 POLL_S = 1e-4
@@ -184,7 +187,9 @@ class _Endpoint:
                 logger.warning("UMBP L1: no XGMI backend, peers are read over RDMA")
         self.engine.create_backend(
             BackendType.RDMA,
-            RdmaBackendConfig(1, -1, 1, PollCqMode.POLLING, enable_notification=False),
+            RdmaBackendConfig(
+                QPS_PER_TRANSFER, -1, 1, PollCqMode.POLLING, enable_notification=False
+            ),
         )
         self._remotes: set[bytes] = set()
 
