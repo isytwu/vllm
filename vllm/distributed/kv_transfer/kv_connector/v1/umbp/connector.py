@@ -379,8 +379,10 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         l1_tokens = self._l1_reader.lookup(request, num_computed_tokens)
         if l2_tokens is None or l1_tokens is None:
             return None, False
-        # A tie goes to the local DRAM tier.
-        if l1_tokens > l2_tokens:
+        assert self._l1_config is not None
+        if l1_tokens > l2_tokens or (
+            self._l1_config.wins_ties and l1_tokens == l2_tokens > 0
+        ):
             self._l1_chosen.add(request.request_id)
             return l1_tokens, True
         # The plan stays until allocation: the request may be asked again.
