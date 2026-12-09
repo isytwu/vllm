@@ -1,24 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Worker side of L1: MoRI-IO registration, peer reads and their validation."""
+"""Worker side of L1: MoRI-IO registration, peer reads and their validation,
+and owners' copies of evicted rows into their host pool."""
 
 from __future__ import annotations
 
 import contextlib
+import mmap
 import queue
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import msgspec
+import numpy as np
 import torch
 
 from vllm.logger import init_logger
 
 from ..stats import UMBPStoreConnectorStats
-from .config import L1Config
+from .config import STATS_LOG_INTERVAL_S, L1Config
 from .messages import Advertisement, L1Job, L1StepMetadata, OwnerInfo, Segments
 from .tags import TAG_BYTES, TagTable, tag_table_name
 
@@ -34,6 +38,27 @@ MAX_RANGE_BYTES = 16 << 20
 # Tags one landing buffer holds: the longest prefix a single job can read.
 MAX_ROWS_PER_JOB = 1 << 15
 POLL_S = 1e-4
+# Host pool pinning granularity.
+PIN_CHUNK_BYTES = 4 << 30
+
+
+def block_bytes(cache: KVCacheConfig) -> int:
+    """One rank's bytes per block of the L1 cache group."""
+    return sum(size for _, _, size in cache_segments(cache)[0])
+
+
+def pool_segments(segments: Segments, num_slots: int) -> Segments:
+    """Host pool layout: each layer's pages of all slots side by side, so
+    adjacent slots read into adjacent blocks merge like HBM rows do."""
+    result: list[tuple[tuple[int, int, int], ...]] = []
+    for group in segments:
+        regions: list[tuple[int, int, int]] = []
+        offset = 0
+        for _, _, size in group:
+            regions.append((offset, size, size))
+            offset += num_slots * size
+        result.append(tuple(regions))
+    return tuple(result)
 
 
 def cache_segments(cache: KVCacheConfig) -> Segments:
@@ -146,7 +171,7 @@ class _Endpoint:
         status: Any,
         local: Any,
         remote: Any,
-        ranges: list[tuple[int, int, int]],
+        ranges: list[tuple[int, int, int]] | tuple[tuple[int, int, int], ...],
     ) -> None:
         """Post one BatchRead reporting into the caller's `status`, which must
         outlive it even if this raises after a partial submission."""
@@ -162,19 +187,59 @@ class _Endpoint:
         )
 
 
+class _Timing:
+    """Read waits and durations, summarized at most every log interval."""
+
+    def __init__(self) -> None:
+        self._logged_at = time.monotonic()
+        self._clear()
+
+    def _clear(self) -> None:
+        self.jobs = self.blocks = self.skipped = 0
+        self.wait_sum = self.wait_max = self.read_sum = self.read_max = 0.0
+
+    def add(self, wait: float, read: float, blocks: int, skipped: int) -> None:
+        self.jobs += 1
+        self.blocks += blocks
+        self.skipped += skipped
+        self.wait_sum += wait
+        self.wait_max = max(self.wait_max, wait)
+        self.read_sum += read
+        self.read_max = max(self.read_max, read)
+
+    def take(self) -> str | None:
+        now = time.monotonic()
+        if not self.jobs or now - self._logged_at < STATS_LOG_INTERVAL_S:
+            return None
+        self._logged_at = now
+        line = (
+            f"{self.jobs} jobs, {self.blocks} blocks, {self.skipped} skipped "
+            f"before reading; wait {1e3 * self.wait_sum / self.jobs:.1f} / "
+            f"{1e3 * self.wait_max:.1f} ms, read {1e3 * self.read_sum / self.jobs:.1f}"
+            f" / {1e3 * self.read_max:.1f} ms (mean / max)"
+        )
+        self._clear()
+        return line
+
+
 @dataclass
 class _Session:
     kv: Any
+    # Its host pool, if any: rows from `num_rows` on are pool slots.
+    pool: Any
     # The owner's tag table mapped read-only when it is on this host,
     # otherwise its registered memory, read over RDMA.
     tag_table: TagTable | None
     tags: Any
     segments: Segments
+    pool_segments: Segments
+    num_rows: int
 
 
 class L1Transfer:
-    """Register this rank's KV storage; owners also register the tag table,
-    readers run peer reads on a dedicated I/O thread."""
+    """Register this rank's KV storage; owners also register the tag table
+    and their host pool and copy evicted rows into it, readers run peer reads
+    on a dedicated I/O thread."""
 
     def __init__(
         self,
@@ -182,23 +247,33 @@ class L1Transfer:
         kv_cache_config: KVCacheConfig,
         engine_id: str,
         tp_rank: int,
+        tp_size: int = 1,
     ) -> None:
         self._config = config
         self._cache = kv_cache_config
         self._engine_id = engine_id
         self._tp_rank = tp_rank
+        self._tp_size = tp_size
         self.advertisement: bytes = b""
         self._endpoint: _Endpoint | None = None
         self._tag_table: TagTable | None = None
         self._segments: Segments = ()
+        self._kv: torch.Tensor | None = None
         self._kv_memory: Any = None
         self._landing: torch.Tensor | None = None
         self._landing_memory: Any = None
+        # Owners' host pool and the step and completion of each copy into it.
+        self._pool_buffer: mmap.mmap | None = None
+        self._pool: torch.Tensor | None = None
+        self._pool_segments: Segments = ()
+        self._num_slots = 0
+        self._copy_stream: torch.cuda.Stream | None = None
+        self._copies: deque[tuple[int, torch.cuda.Event]] = deque()
         self._sessions: dict[tuple[str, str], _Session] = {}
         self._owners: dict[str, OwnerInfo] = {}
-        self._queue: queue.SimpleQueue[tuple[L1Job, OwnerInfo, Any] | None] = (
-            queue.SimpleQueue()
-        )
+        self._queue: queue.SimpleQueue[
+            tuple[L1Job, OwnerInfo, Any, float] | None
+        ] = queue.SimpleQueue()
         self._lock = threading.Lock()
         self._finished: set[str] = set()
         self._invalid: set[int] = set()
@@ -208,6 +283,8 @@ class L1Transfer:
         self._stats = UMBPStoreConnectorStats()
         self._block_bytes: list[int] = []
         self._warned_at = 0.0
+        # I/O thread only: read latencies since the last log line.
+        self._timing = _Timing()
 
     def register(self, kv_caches: dict[str, torch.Tensor]) -> None:
         storages = {
@@ -220,16 +297,23 @@ class L1Transfer:
         kv = torch.empty(0, dtype=torch.uint8, device=storage.device).set_(
             storage, 0, (storage.nbytes(),), (1,)
         )
+        self._kv = kv
         self._segments = cache_segments(self._cache)
         self._block_bytes = [sum(r[2] for r in group) for group in self._segments]
         self._endpoint = _Endpoint(self._config.rdma_host, self._config.xgmi)
         self._kv_memory, kv_packed = self._endpoint.register(kv)
-        tag_packed = b""
+        tag_packed = pool_packed = b""
         if self._config.owns:
+            self._num_slots = self._config.pool_slots(
+                self._block_bytes[0], self._tp_size
+            )
             self._tag_table = TagTable(
-                tag_table_name(self._engine_id), self._cache.num_blocks
+                tag_table_name(self._engine_id),
+                self._cache.num_blocks + self._num_slots,
             )
             _, tag_packed = self._endpoint.register(self._tag_table.tensor())
+            if self._num_slots:
+                pool_packed = self._create_pool(storage.device)
         if self._config.reads:
             self._landing = torch.zeros(
                 MAX_ROWS_PER_JOB, dtype=torch.int64, pin_memory=True
@@ -249,24 +333,97 @@ class L1Transfer:
                 self._segments,
                 host=self._config.rdma_host,
                 tag_table=self._tag_table.name if self._tag_table is not None else "",
+                pool_memory=pool_packed,
+                pool_segments=self._pool_segments,
+                num_slots=self._num_slots,
             )
         )
+
+    def _create_pool(self, device: torch.device) -> bytes:
+        from vllm.v1.kv_offload.cpu.host_register import host_register
+
+        assert self._endpoint is not None
+        size = self._num_slots * self._block_bytes[0]
+        start = time.monotonic()
+        self._pool_buffer = mmap.mmap(
+            -1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
+        )
+        with contextlib.suppress(AttributeError, OSError):
+            self._pool_buffer.madvise(mmap.MADV_HUGEPAGE)
+        self._pool = torch.frombuffer(self._pool_buffer, dtype=torch.uint8)
+        base = self._pool.data_ptr()
+        # Pinned for full-speed copies from the GPU; pageable still works.
+        for offset in range(0, size, PIN_CHUNK_BYTES):
+            if not host_register(base + offset, min(PIN_CHUNK_BYTES, size - offset)):
+                break
+        self._pool_segments = pool_segments(self._segments, self._num_slots)
+        _, packed = self._endpoint.register(self._pool)
+        self._copy_stream = torch.cuda.Stream(device)
+        logger.info(
+            "UMBP L1 rank %d: host pool of %d slots, %.1f GB, ready in %.1f s",
+            self._tp_rank,
+            self._num_slots,
+            size / 1e9,
+            time.monotonic() - start,
+        )
+        return packed
 
     # Model thread
     def submit(self, metadata: L1StepMetadata) -> None:
         self.last_step = metadata.step
         self._owners.update(metadata.owners)
+        if metadata.writebacks:
+            self._copy_to_pool(metadata.step, metadata.writebacks)
         if not metadata.jobs:
             return
         # Targets may still be written by an earlier step still in flight.
         fence = torch.cuda.Event()
         fence.record()
+        now = time.monotonic()
         for job in metadata.jobs:
             owner = self._owners.get(job.node_id)
             if owner is None or owner.incarnation != job.incarnation:
                 self._report(job, valid=0)
                 continue
-            self._queue.put((job, owner, fence))
+            self._queue.put((job, owner, fence, now))
+
+    def _copy_to_pool(self, step: int, writebacks: list[tuple[int, int]]) -> None:
+        """Copy withheld rows into their slots on the copy stream. The rows hold
+        published KV, so no write to them is pending, and the scheduler hands
+        them out again only after `copied_step` covers this step."""
+        from vllm import _custom_ops as ops
+
+        assert self._kv is not None and self._pool is not None
+        rows = np.array([row for row, _ in writebacks], dtype=np.int64)
+        slots = np.array([slot for _, slot in writebacks], dtype=np.int64)
+        hbm = np.array(self._segments[0], dtype=np.int64)
+        pool = np.array(self._pool_segments[0], dtype=np.int64)
+        src = self._kv.data_ptr() + hbm[:, 0] + rows[:, None] * hbm[:, 1]
+        dst = self._pool.data_ptr() + pool[:, 0] + slots[:, None] * pool[:, 1]
+        sizes = np.broadcast_to(hbm[:, 2], src.shape)
+        assert self._copy_stream is not None
+        done = torch.cuda.Event()
+        with torch.cuda.stream(self._copy_stream):
+            ops.swap_blocks_batch(
+                torch.from_numpy(src.reshape(-1)),
+                torch.from_numpy(dst.reshape(-1)),
+                torch.from_numpy(np.ascontiguousarray(sizes).reshape(-1)),
+            )
+            done.record(self._copy_stream)
+        self._copies.append((step, done))
+        with self._lock:
+            self._stats.record(
+                "l1_writeback",
+                submitted=len(writebacks),
+                completed=len(writebacks),
+                num_bytes=len(writebacks) * self._block_bytes[0],
+            )
+
+    def copied_step(self) -> int:
+        """The last step whose pool copies, and all earlier ones, are done."""
+        while self._copies and self._copies[0][1].query():
+            self._copies.popleft()
+        return self._copies[0][0] - 1 if self._copies else self.last_step
 
     def take_results(self) -> tuple[set[str], set[int]]:
         with self._lock:
@@ -281,7 +438,7 @@ class L1Transfer:
             stats, self._stats = self._stats, UMBPStoreConnectorStats()
         return stats
 
-    def _report(self, job: L1Job, valid: int) -> None:
+    def _report(self, job: L1Job, valid: int, num_rows: int | None = None) -> None:
         count = len(job.blocks)
         with self._lock:
             self._finished.add(job.request_id)
@@ -293,6 +450,18 @@ class L1Transfer:
                 failed=count - valid,
                 num_bytes=sum(self._block_bytes[g] for g, _, _ in job.blocks[:valid]),
             )
+            if num_rows is None:
+                return
+            pool = [row >= num_rows for _, row, _ in job.blocks]
+            if any(pool):
+                kept = sum(pool[:valid])
+                self._stats.record(
+                    "l1_read_dram",
+                    submitted=sum(pool),
+                    completed=kept,
+                    failed=sum(pool) - kept,
+                    num_bytes=kept * self._block_bytes[0],
+                )
 
     # I/O thread
     def _session(self, job: L1Job, owner: OwnerInfo) -> _Session:
@@ -312,15 +481,22 @@ class L1Transfer:
             if advert.tag_table and advert.host == self._config.rdma_host:
                 with contextlib.suppress(FileNotFoundError):
                     tag_table = TagTable(
-                        advert.tag_table, advert.num_blocks, readonly=True
+                        advert.tag_table,
+                        advert.num_blocks + advert.num_slots,
+                        readonly=True,
                     )
             session = _Session(
                 self._endpoint.remote_memory(advert.engine, advert.kv_memory),
+                self._endpoint.remote_memory(advert.engine, advert.pool_memory)
+                if advert.pool_memory
+                else None,
                 tag_table,
                 None
                 if tag_table is not None
                 else self._endpoint.remote_memory(advert.engine, advert.tag_memory),
                 advert.segments,
+                advert.pool_segments,
+                advert.num_blocks,
             )
             self._sessions[key] = session
         return session
@@ -346,18 +522,22 @@ class L1Transfer:
             time.sleep(POLL_S)
 
     def _read(
-        self, local: Any, remote: Any, ranges: list[tuple[int, int, int]]
+        self, local: Any, reads: list[tuple[Any, list[tuple[int, int, int]]]]
     ) -> bool:
+        """Copy (remote memory, ranges) pairs into `local`."""
         assert self._endpoint is not None
         pending: list[Any] = []
         ok = True
-        for begin in range(0, len(ranges), MAX_RANGES_PER_POST):
+        posts = [
+            (remote, ranges[begin : begin + MAX_RANGES_PER_POST])
+            for remote, ranges in reads
+            for begin in range(0, len(ranges), MAX_RANGES_PER_POST)
+        ]
+        for remote, chunk in posts:
             status = self._endpoint.status()
             pending.append(status)
             try:
-                self._endpoint.post(
-                    status, local, remote, ranges[begin : begin + MAX_RANGES_PER_POST]
-                )
+                self._endpoint.post(status, local, remote, chunk)
             except Exception:
                 logger.warning("UMBP L1 BatchRead post failed", exc_info=True)
                 ok = False
@@ -383,9 +563,11 @@ class L1Transfer:
             self._warned_at = now
             logger.warning(message, *args)
 
-    def _read_tags(self, job: L1Job, session: _Session) -> list[int]:
+    def _read_tags(
+        self, blocks: tuple[tuple[int, int, int], ...], session: _Session
+    ) -> list[int]:
         """The rows' tags, read after their data; empty if the read failed."""
-        rows = [row for _, row, _ in job.blocks]
+        rows = [row for _, row, _ in blocks]
         if session.tag_table is not None:
             array = session.tag_table.array
             return [int(array[row]) for row in rows]
@@ -395,9 +577,49 @@ class L1Transfer:
             (index * TAG_BYTES, row * TAG_BYTES, TAG_BYTES)
             for index, row in enumerate(rows)
         ]
-        if not self._read(self._landing_memory, session.tags, tag_ranges):
+        if not self._read(self._landing_memory, [(session.tags, tag_ranges)]):
             return []
         return self._landing[: len(rows)].tolist()
+
+    def _still_tagged(
+        self, job: L1Job, session: _Session
+    ) -> tuple[tuple[int, int, int], ...]:
+        """The leading blocks whose rows still hold their versions. Only a
+        same-host table is checked: reused rows are skipped, not trusted."""
+        if session.tag_table is None:
+            return job.blocks
+        array = session.tag_table.array
+        count = 0
+        for (_, row, _), version in zip(job.blocks, job.versions):
+            if int(array[row]) != version:
+                break
+            count += 1
+        return job.blocks[:count]
+
+    def _reads(
+        self, blocks: tuple[tuple[int, int, int], ...], session: _Session
+    ) -> list[tuple[Any, list[tuple[int, int, int]]]] | None:
+        hbm = [block for block in blocks if block[1] < session.num_rows]
+        pool = [
+            (group, row - session.num_rows, target)
+            for group, row, target in blocks
+            if row >= session.num_rows
+        ]
+        reads = []
+        if hbm:
+            reads.append(
+                (session.kv, plan_ranges(tuple(hbm), session.segments, self._segments))
+            )
+        if pool:
+            if session.pool is None:
+                return None
+            reads.append(
+                (
+                    session.pool,
+                    plan_ranges(tuple(pool), session.pool_segments, self._segments),
+                )
+            )
+        return reads
 
     def _run(self) -> None:
         torch.accelerator.set_device_index(self._device)
@@ -405,15 +627,21 @@ class L1Transfer:
             item = self._queue.get()
             if item is None:
                 return
-            job, owner, fence = item
+            job, owner, fence, submitted = item
             valid = 0
+            num_rows = None
             try:
                 while not fence.query():
                     time.sleep(POLL_S)
+                started = time.monotonic()
                 session = self._session(job, owner)
-                ranges = plan_ranges(job.blocks, session.segments, self._segments)
-                if self._read(self._kv_memory, session.kv, ranges):
-                    tags = self._read_tags(job, session)
+                num_rows = session.num_rows
+                blocks = self._still_tagged(job, session)
+                reads = self._reads(blocks, session) if blocks else []
+                if reads is None:
+                    self._warn("UMBP L1 owner %s has no host pool", job.node_id)
+                elif not reads or self._read(self._kv_memory, reads):
+                    tags = self._read_tags(blocks, session) if blocks else []
                     while valid < len(tags) and tags[valid] == job.versions[valid]:
                         valid += 1
                     if valid < len(job.blocks):
@@ -422,7 +650,7 @@ class L1Transfer:
                             valid,
                             len(job.blocks),
                             job.node_id,
-                            "rows reused" if tags else "tag read failed",
+                            "rows reused" if tags or not blocks else "tag read failed",
                         )
                 else:
                     self._warn(
@@ -430,11 +658,20 @@ class L1Transfer:
                         len(job.blocks),
                         job.node_id,
                     )
+                self._timing.add(
+                    started - submitted,
+                    time.monotonic() - started,
+                    len(job.blocks),
+                    len(job.blocks) - len(blocks),
+                )
             except Exception:
                 logger.warning(
                     "UMBP L1 read failed request=%s", job.request_id, exc_info=True
                 )
-            self._report(job, valid)
+            self._report(job, valid, num_rows)
+            line = self._timing.take()
+            if line:
+                logger.info("UMBP L1 reads (rank %d): %s", self._tp_rank, line)
 
     def close(self) -> None:
         self._stop.set()

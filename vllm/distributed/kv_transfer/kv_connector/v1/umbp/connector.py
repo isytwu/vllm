@@ -7,6 +7,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
+import msgspec
 import torch
 
 from vllm.config import KVTransferConfig, VllmConfig
@@ -43,10 +44,10 @@ from .data import (
 )
 from .l1.config import L1Config
 from .l1.keys import L1KeyCodec
-from .l1.messages import L1StepMetadata
+from .l1.messages import Advertisement, L1StepMetadata
 from .l1.owner import L1Owner
 from .l1.reader import L1Reader
-from .l1.transfer import L1Transfer
+from .l1.transfer import L1Transfer, block_bytes
 from .runtime import UMBPRuntimeConfig, UMBPRuntimeFactory
 from .scheduler import UMBPStoreConnectorScheduler
 from .stats import UMBPStoreConnectorStats, UMBPStorePromMetrics
@@ -250,7 +251,14 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             if config.reads:
                 self._l1_reader = L1Reader(config, block_size, group_id=0)
             if config.owns:
-                self._l1_owner = L1Owner(config, engine_id, kv_cache_config.num_blocks)
+                self._l1_owner = L1Owner(
+                    config,
+                    engine_id,
+                    kv_cache_config.num_blocks,
+                    config.pool_slots(
+                        block_bytes(kv_cache_config), self._topology.tp_size
+                    ),
+                )
         else:
             self._l1_namespace = UMBPNamespace.from_vllm_config(
                 vllm_config, kv_cache_config, include_foreign=False
@@ -262,7 +270,11 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 self._l1_namespace,
             )
             self._l1_transfer = L1Transfer(
-                config, kv_cache_config, engine_id, self._topology.tp_rank
+                config,
+                kv_cache_config,
+                engine_id,
+                self._topology.tp_rank,
+                self._topology.tp_size,
             )
 
     def _codec(self, namespace: UMBPNamespace) -> BlockIdentityCodec:
@@ -363,6 +375,15 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             adverts = [report.l1_advertisement for report in reports]
             if len(adverts) != topology.tp_size or not all(adverts):
                 raise ValueError("UMBP L1 owner needs every TP rank's registration")
+            slots = {
+                msgspec.msgpack.decode(advert, type=Advertisement).num_slots
+                for advert in adverts
+            }
+            if slots != {self._l1_owner.num_slots}:
+                raise ValueError(
+                    f"UMBP L1 owner has {self._l1_owner.num_slots} pool slots, "
+                    f"its workers {sorted(slots)}"
+                )
             self._l1_owner.bind(codec, adverts)
 
     def get_num_new_matched_tokens(
@@ -424,6 +445,7 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if self._l1_owner is not None:
             if gpu_block_pool.lease_guard is not None:
                 raise RuntimeError("the GPU block pool already has a lease guard")
+            self._l1_owner.bind_block_pool(gpu_block_pool)
             gpu_block_pool.lease_guard = self._l1_owner
 
     def bind_kv_cache_manager(self, kv_cache_manager: Any) -> None:
@@ -453,7 +475,7 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
                     self._l1_reader.finished(request_id)
                 l1.jobs, l1.owners = self._l1_reader.take()
             if self._l1_owner is not None:
-                self._l1_owner.end_schedule(step)
+                l1.writebacks = self._l1_owner.end_schedule(step)
             meta.l1 = l1
         return meta
 
@@ -494,6 +516,7 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 and metadata.l1_step >= 0
             ):
                 self._l1_owner.step_done(metadata.l1_step)
+                self._l1_owner.copied(metadata.l1_copied)
         if self.connector_scheduler is None:
             return
         events = connector_output.kv_cache_events
@@ -639,6 +662,7 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         )
         if self._l1_transfer is not None:
             meta.l1_step = self._l1_transfer.last_step
+            meta.l1_copied = self._l1_transfer.copied_step()
         return meta
 
     def get_kv_connector_stats(self) -> UMBPStoreConnectorStats | None:

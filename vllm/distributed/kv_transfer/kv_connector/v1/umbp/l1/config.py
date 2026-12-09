@@ -23,6 +23,7 @@ _FIELDS = {
     "resolve_timeout_s",
     "xgmi",
     "wins_ties",
+    "dram_gb",
 }
 
 
@@ -52,6 +53,9 @@ class L1Config:
     xgmi: bool = False
     # Serve a hit from L1 when L2 has one as long (default: L2, the local tier).
     wins_ties: bool = False
+    # Owners: host memory per engine (all TP ranks) that keeps the blocks this
+    # engine evicts from HBM, still lent to readers; 0 drops them.
+    dram_gb: float = 0.0
 
     @property
     def reads(self) -> bool:
@@ -60,6 +64,12 @@ class L1Config:
     @property
     def owns(self) -> bool:
         return self.role in ("owner", "both")
+
+    def pool_slots(self, block_bytes: int, tp_size: int) -> int:
+        """Blocks the host pool holds, given one rank's bytes per block."""
+        if not self.owns or self.dram_gb <= 0 or block_bytes <= 0:
+            return 0
+        return int(self.dram_gb * 1e9) // (block_bytes * tp_size)
 
     @classmethod
     def from_extra(cls, extra: dict[str, Any]) -> L1Config | None:
@@ -90,9 +100,12 @@ class L1Config:
             resolve_timeout_s=float(raw.get("resolve_timeout_s", 2.0)),
             xgmi=bool(raw.get("xgmi", False)),
             wins_ties=bool(raw.get("wins_ties", False)),
+            dram_gb=float(raw.get("dram_gb", 0.0)),
         )
         if config.min_blocks < 1:
             raise ValueError("l1.min_blocks must be positive")
+        if config.dram_gb < 0:
+            raise ValueError("l1.dram_gb must not be negative")
         if "/" in config.node_name or "@" in config.node_name:
             raise ValueError("l1.node_name must not contain '/' or '@'")
         return config

@@ -978,8 +978,11 @@ class UMBPConnectorWorkerMetadata(KVConnectorWorkerMetadata):
     """Worker completion metadata aggregated across ranks."""
 
     store_events: dict[int, StoreEventResult] = field(default_factory=dict)
-    # L1 mode: the last step this worker processed; aggregates to the minimum.
+    # L1 mode: the last step this worker processed, and the last step whose
+    # host pool copies (and all earlier ones) it finished; both aggregate to
+    # the minimum.
     l1_step: int = -1
+    l1_copied: int = -1
 
     def aggregate(
         self, other: KVConnectorWorkerMetadata
@@ -989,4 +992,5 @@ class UMBPConnectorWorkerMetadata(KVConnectorWorkerMetadata):
         for event, result in other.store_events.items():
             self.store_events.setdefault(event, StoreEventResult()).merge(result)
         self.l1_step = min(self.l1_step, other.l1_step)
+        self.l1_copied = min(self.l1_copied, other.l1_copied)
         return self

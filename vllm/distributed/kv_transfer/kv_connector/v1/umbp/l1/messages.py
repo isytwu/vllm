@@ -24,6 +24,11 @@ class Advertisement(msgspec.Struct, frozen=True):
     segments: Segments
     host: str = ""
     tag_table: str = ""
+    # Owners with a host pool: owner row `num_blocks + slot` is pool slot `slot`,
+    # tagged at that row of the tag table.
+    pool_memory: bytes = b""
+    pool_segments: Segments = ()
+    num_slots: int = 0
 
 
 class ResolveRequest(msgspec.Struct):
@@ -42,7 +47,8 @@ class OwnerInfo(msgspec.Struct, frozen=True):
 
 class ResolveReply(msgspec.Struct):
     incarnation: str
-    # Rows and versions of the leading published keys, stopping at the first miss.
+    # Rows and versions of the leading published keys, stopping at the first
+    # miss; rows from the owner's `num_blocks` on are its host pool slots.
     rows: list[int]
     versions: list[int]
     owner: OwnerInfo | None = None
@@ -68,3 +74,5 @@ class L1StepMetadata:
     jobs: list[L1Job] = field(default_factory=list)
     # Owners readers are about to read for the first time, by node id.
     owners: dict[str, OwnerInfo] = field(default_factory=dict)
+    # Owners: (HBM row, pool slot) copies of rows withheld from the block pool.
+    writebacks: list[tuple[int, int]] = field(default_factory=list)

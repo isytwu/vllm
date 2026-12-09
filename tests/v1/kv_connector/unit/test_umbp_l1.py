@@ -47,6 +47,15 @@ class FakePublisher:
 @dataclass
 class Block:
     block_id: int
+    ref_cnt: int = 0
+
+
+class FakeBlockPool:
+    def __init__(self):
+        self.returned: list[Block] = []
+
+    def return_withheld(self, blocks):
+        self.returned.extend(blocks)
 
 
 @dataclass
@@ -234,23 +243,176 @@ def test_plan_ranges_merges_adjacent_rows_per_layer():
     ]
 
 
+def session(tag_table=None, segments=(), pool_segments=(), num_rows=8, pool=None):
+    return transfer._Session(
+        kv="kv",
+        pool=pool,
+        tag_table=tag_table,
+        tags=None,
+        segments=segments,
+        pool_segments=pool_segments,
+        num_rows=num_rows,
+    )
+
+
 def test_same_host_reader_loads_tags_from_the_owner_table():
     name = f"vllm-umbp-l1-test-{uuid4().hex[:12]}"
     table = TagTable(name, 8)
     try:
         table.set(3, 77)
         table.set(5, 99)
-        session = transfer._Session(
-            kv=None, tag_table=TagTable(name, 8, readonly=True), tags=None, segments=()
-        )
-        job = L1Job("r", "n", "i", ((0, 3, 0), (0, 5, 1), (0, 6, 2)), (77, 99, 0))
+        owner_table = session(TagTable(name, 8, readonly=True))
+        job = L1Job("r", "n", "i", ((0, 3, 0), (0, 5, 1), (0, 6, 2)), (77, 99, 55))
         io = transfer.L1Transfer.__new__(transfer.L1Transfer)
-        assert io._read_tags(job, session) == [77, 99, 0]
+        assert io._read_tags(job.blocks, owner_table) == [77, 99, 0]
+        # Rows already reused are not read at all.
+        assert io._still_tagged(job, owner_table) == job.blocks[:2]
         # The owner's eviction is visible to the next load.
         table.clear(3)
-        assert io._read_tags(job, session)[0] == 0
+        assert io._read_tags(job.blocks, owner_table)[0] == 0
+        assert io._still_tagged(job, owner_table) == ()
     finally:
         table.unlink()
+
+
+def test_pool_reads_use_the_pool_layout():
+    # Two layers of 16-byte pages; the owner has 8 rows and a 4-slot pool.
+    hbm = (((0, 16, 16), (1000, 16, 16)),)
+    pool = transfer.pool_segments(hbm, num_slots=4)
+    assert pool == (((0, 16, 16), (64, 16, 16)),)
+    io = transfer.L1Transfer.__new__(transfer.L1Transfer)
+    io._segments = (((0, 16, 16), (2000, 16, 16)),)
+    owner_session = session(segments=hbm, pool_segments=pool, pool="pool")
+    # Row 2 is in HBM; rows 9 and 10 are slots 1 and 2, read into blocks 4 and 5.
+    reads = io._reads(((0, 2, 3), (0, 9, 4), (0, 10, 5)), owner_session)
+    assert reads == [
+        ("kv", [(48, 32, 16), (2048, 1032, 16)]),
+        ("pool", [(64, 16, 32), (2064, 80, 32)]),
+    ]
+    # An owner without a pool cannot serve slots.
+    assert io._reads(((0, 9, 4),), session(segments=hbm)) is None
+
+
+def test_copied_step_waits_for_every_earlier_copy():
+    class Event:
+        def __init__(self, done):
+            self.done = done
+
+        def query(self):
+            return self.done
+
+    io = transfer.L1Transfer.__new__(transfer.L1Transfer)
+    first, second = Event(False), Event(True)
+    io._copies = transfer.deque([(3, first), (5, second)])
+    io.last_step = 6
+    assert io.copied_step() == 2
+    first.done = True
+    assert io.copied_step() == 6
+
+
+@pytest.fixture
+def pooled(monkeypatch):
+    monkeypatch.setattr(owner, "MasterPublisher", FakePublisher)
+    lender = owner.L1Owner(config(), engine_id=uuid4().hex, num_blocks=16, num_slots=2)
+    lender.bind(CODEC, [])
+    lender.bind_block_pool(FakeBlockPool())
+    yield lender
+    lender.close()
+
+
+def publish(lender, step: int, rows: dict[int, int]) -> dict[int, str]:
+    keys = {row: cache(lender, row, i) for row, i in rows.items()}
+    assert lender.end_schedule(step) == []
+    lender.step_done(step)
+    return keys
+
+
+def write_back(lender, step: int, *rows: int) -> list[tuple[int, int]]:
+    for row in rows:
+        assert lender.on_uncached(Block(row), popped=True) is True
+    writebacks = lender.end_schedule(step)
+    assert [row for row, _ in writebacks] == list(rows)
+    return writebacks
+
+
+def test_pool_withholds_an_evicted_row_until_its_copy_is_done(pooled):
+    key = publish(pooled, 0, {3: 7})[3]
+    reserve = pooled.admission_reserve()
+    [(row, slot)] = write_back(pooled, 1, 3)
+    assert pooled.admission_reserve() == reserve - 1
+    # Until the copy is done the row stays readable and is not returned.
+    assert pooled.resolve(ResolveRequest([key])).rows == [3]
+    pooled.copied(0)
+    assert pooled._block_pool.returned == []
+    assert pooled._tags.array[3] != 0
+    pooled.copied(1)
+    reply = pooled.resolve(ResolveRequest([key]))
+    assert reply.rows == [16 + slot]
+    assert pooled._tags.array[16 + slot] == reply.versions[0] != 0
+    # The row was zeroed before it went back to the block pool.
+    assert pooled._tags.array[3] == 0
+    assert [b.block_id for b in pooled._block_pool.returned] == [3]
+    assert pooled.admission_reserve() == reserve
+    assert key in pooled._publisher.held
+    assert pooled.stats["written_back"] == 1
+
+
+def test_pool_evicts_its_least_recently_resolved_slot(pooled):
+    keys = publish(pooled, 0, {1: 1, 2: 2, 3: 3})
+    write_back(pooled, 1, 1, 2)
+    pooled.copied(1)
+    # Reading block 1 makes block 2 the least recently used.
+    pooled.resolve(ResolveRequest([keys[1]]))
+    [(_, slot)] = write_back(pooled, 2, 3)
+    assert pooled.resolve(ResolveRequest([keys[2]])).rows == []
+    assert keys[2] not in pooled._publisher.held
+    # A reader of block 2's old copy now sees the slot zeroed.
+    assert pooled._tags.array[16 + slot] == 0
+    pooled.copied(2)
+    assert pooled.resolve(ResolveRequest([keys[1]])).rows[0] >= 16
+    assert pooled.resolve(ResolveRequest([keys[3]])).rows == [16 + slot]
+    assert pooled.stats["pool_evicted"] == 1
+
+
+def test_block_the_pool_holds_is_served_from_hbm_and_not_copied_again(pooled):
+    key = publish(pooled, 0, {4: 9})[4]
+    write_back(pooled, 1, 4)
+    pooled.copied(1)
+    pool_row = pooled.resolve(ResolveRequest([key])).rows[0]
+    # The block comes back into HBM, e.g. handed over again by the prefill.
+    publish(pooled, 2, {6: 9})
+    assert pooled.resolve(ResolveRequest([key])).rows == [6]
+    assert pooled.on_uncached(Block(6), popped=True) is False
+    assert pooled.end_schedule(3) == []
+    assert pooled.resolve(ResolveRequest([key])).rows == [pool_row]
+    assert key in pooled._publisher.held
+
+
+def test_withholding_stops_at_the_reserve(pooled):
+    publish(pooled, 0, {1: 1, 2: 2})
+    pooled._max_withheld = 1
+    assert pooled.on_uncached(Block(1), popped=True) is True
+    assert pooled.admission_reserve() == 0
+    # Beyond the reserve an evicted row is dropped, as without a pool.
+    assert pooled.on_uncached(Block(2), popped=True) is False
+    assert pooled.stats["not_written_back"] == 1
+    assert [row for row, _ in pooled.end_schedule(1)] == [1]
+    # A row still referenced is never withheld.
+    publish(pooled, 2, {5: 5})
+    pooled._max_withheld = 8
+    assert pooled.on_uncached(Block(5, ref_cnt=1), popped=False) is False
+
+
+def test_reset_waits_for_withheld_rows(pooled):
+    publish(pooled, 0, {1: 1})
+    write_back(pooled, 1, 1)
+    with pooled.reset_scope() as ready:
+        assert ready is False
+    pooled.copied(1)
+    with pooled.reset_scope() as ready:
+        assert ready is True
+    assert pooled._pool == {} and pooled._slots == {}
+    assert sorted(pooled._free_slots) == [0, 1]
 
 
 def test_reader_does_not_retry_l1_after_a_failed_read(monkeypatch):
