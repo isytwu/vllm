@@ -312,6 +312,7 @@ def test_copied_step_waits_for_every_earlier_copy():
             return self.done
 
     io = transfer.L1Transfer.__new__(transfer.L1Transfer)
+    io._sdma = None
     first, second = Event(False), Event(True)
     io._copies = transfer.deque([(3, first), (5, second)])
     io.last_step = 6
