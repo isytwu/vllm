@@ -398,7 +398,10 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         from_l1 = request.request_id in self._l1_chosen and num_external_tokens > 0
         self._l1_chosen.discard(request.request_id)
         if self.connector_scheduler is not None:
-            # L2 still tracks the request's blocks to store them; it loads nothing.
+            # L2 still tracks the request's blocks to store them; it loads
+            # nothing, and skips the blocks its own hit found in the pool.
+            if from_l1:
+                self.connector_scheduler.keep_hit_as_residency(request)
             self.connector_scheduler.update_state_after_alloc(
                 request, blocks, 0 if from_l1 else num_external_tokens
             )

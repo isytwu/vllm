@@ -671,6 +671,13 @@ class UMBPStoreConnectorScheduler:
     def _reset_lookup_coordinator(self) -> None:
         self._lookup_pool.clear_lookup()
 
+    def keep_hit_as_residency(self, request: Request) -> None:
+        """Another tier loads this request's prefix; the hit found here still
+        tells which of those blocks the pool already holds and need no store."""
+        spec = self._load_specs.pop(request.request_id, None)
+        if spec is not None:
+            self._tracker_for_request(request.request_id).load_spec = spec
+
     def update_state_after_alloc(
         self,
         request: Request,
