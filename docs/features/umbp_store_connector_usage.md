@@ -39,7 +39,7 @@ Set these options in `kv_connector_extra_config`:
 | `total_capacity_bytes` | | Pool size per engine, split evenly across its workers. Exclusive with `capacity_bytes`. |
 | `lookup_instance` | | Distinguishes independent engines serving the same model on one host. Data-parallel ranks are already distinguished. |
 | `lookup_dir` | `/tmp` | Directory of the per-worker lookup sockets. |
-| `dram_high_watermark`, `dram_low_watermark` | MORI defaults | Pool occupancy at which eviction starts and stops. |
+| `dram_high_watermark`, `dram_low_watermark` | 0.99, 0.97 | Pool occupancy at which eviction starts and stops. MORI's own defaults (0.9, 0.7) keep a full pool under 80% occupied on average. |
 | `dram_use_hugepages`, `dram_hugepage_size`, `dram_numa_node`, `dram_prefault` | MORI defaults | Allocation of each worker's pool. |
 
 ## Standalone mode

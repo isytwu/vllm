@@ -47,6 +47,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime import (
     embedded,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.embedded import (
+    _dram_watermarks,
     _lookup_socket_path,
     _MoriLookupServer,
     _MoriSchedulerHandle,
@@ -360,6 +361,7 @@ def test_bulk_load_falls_back_for_entire_mixed_batch(bulk_worker, special):
     ("options", "error"),
     [
         ({"dram_low_watermark": 0.9, "dram_high_watermark": 0.7}, "must not"),
+        ({"dram_high_watermark": 0.9}, "must not"),
         ({"dram_use_hugepages": 1}, "boolean"),
         ({"dram_numa_node": -2}, ">= -1"),
         ({"dram_hugepage_size": 0}, "positive integer"),
@@ -406,6 +408,10 @@ def test_mori_client_is_created_only_for_worker(monkeypatch, socket_dir):
     try:
         assert len(configs) == 1
         assert configs[0].dram.capacity_bytes == 1024
+        assert (configs[0].dram.high_watermark, configs[0].dram.low_watermark) == (
+            0.99,
+            0.97,
+        )
     finally:
         worker.close()
 
@@ -953,3 +959,10 @@ def test_synchronous_load_blocks_skip_zeroing(monkeypatch, socket_dir, load_fail
         assert reused.new_block_ids_to_zero == reused_ids
     _run_to_completion(scheduler, worker)
     worker.shutdown()
+
+
+def test_embedded_dram_watermarks_default_high_and_accept_overrides():
+    assert _dram_watermarks({}) == (0.99, 0.97)
+    assert _dram_watermarks(
+        {"dram_high_watermark": 0.9, "dram_low_watermark": 0.7}
+    ) == (0.9, 0.7)
