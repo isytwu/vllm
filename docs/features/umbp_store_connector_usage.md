@@ -43,6 +43,24 @@ Set these options in `kv_connector_extra_config`:
 | `dram_page_size` | The KV object size | Allocation unit of each worker's pool. By default it is one block's bytes on one worker when every KV cache group has the same object size, and MORI's default (64 KiB) otherwise; a `UMBP_EMBEDDED_DRAM_PAGE_SIZE` environment variable overrides both. Objects occupy whole pages. |
 | `dram_use_hugepages`, `dram_hugepage_size`, `dram_numa_node`, `dram_prefault` | MORI defaults | Allocation of each worker's pool. |
 
+#### Copies between the pool and the GPU
+
+A KV object is one block's slice of every layer, so a transfer is many small
+fragments (for example 125 of about 24 KiB each). MORI copies such a batch with
+a gather kernel, which runs on the compute units of the GPU that the engine is
+using. With MORI 28eafd841 or later, these environment variables move the
+copies to the SDMA engines instead:
+
+```bash
+export UMBP_HBM_COPY_HSA=1
+export HSA_SDMA_LINEAR_B2B=1
+```
+
+Set both in the engine's environment before it starts. The ROCm runtime reads
+`HSA_SDMA_LINEAR_B2B` once, when HIP initializes; without it, the SDMA path is
+slower than the copies it replaces. When the path is active, MORI logs
+`[HsaBatchCopy] SDMA batch copies enabled` (with `MORI_UMBP_LOG_LEVEL=info`).
+
 ## Standalone mode
 
 In standalone mode, a node-local `umbp_standalone_server` owns one DRAM pool.
