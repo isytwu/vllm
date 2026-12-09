@@ -7,7 +7,7 @@ from __future__ import annotations
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import msgspec
@@ -23,6 +23,10 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+# How long a lookup's answer is reused while the request waits: long enough
+# to meet L2's lookup, short enough not to miss rows published meanwhile.
+PLAN_TTL_S = 1.0
 
 
 @dataclass(frozen=True)
@@ -47,6 +51,7 @@ class _Plan:
     num_tokens: int
     # None: L1 has nothing for this request in this state.
     found: _Found | None
+    created: float = field(default_factory=time.monotonic)
 
     @property
     def num_blocks(self) -> int:
@@ -150,6 +155,7 @@ class L1Reader:
             and plan is not None
             and plan.local_tokens == local_tokens
             and plan.num_tokens == request.num_tokens
+            and time.monotonic() - plan.created < PLAN_TTL_S
         ):
             # Asked again before allocation (e.g. while L2 still looks up):
             # keep the answer rather than racing a new lookup against L2's.
