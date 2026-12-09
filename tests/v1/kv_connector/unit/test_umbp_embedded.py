@@ -3,6 +3,7 @@
 
 import ctypes
 import importlib.util
+import os
 import sys
 import threading
 from dataclasses import replace
@@ -32,6 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
     BlockIdentityCodec,
     BlockLoadBatch,
     BlockTransferPlan,
+    KVLayoutDescriptor,
     KVLayoutPlanner,
     KVRange,
     KVRegion,
@@ -48,6 +50,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.embedded import (
     _dram_watermarks,
+    _embedded_page_size,
     _lookup_socket_path,
     _MoriLookupServer,
     _MoriSchedulerHandle,
@@ -365,6 +368,7 @@ def test_bulk_load_falls_back_for_entire_mixed_batch(bulk_worker, special):
         ({"dram_use_hugepages": 1}, "boolean"),
         ({"dram_numa_node": -2}, ">= -1"),
         ({"dram_hugepage_size": 0}, "positive integer"),
+        ({"dram_page_size": 0}, "positive integer"),
         ({"capacity_bytes": 1024, "total_capacity_bytes": 4096}, "mutually exclusive"),
     ],
 )
@@ -391,9 +395,12 @@ def test_mori_client_is_created_only_for_worker(monkeypatch, socket_dir):
         runtime.create_worker_handle("worker-only", topology, layout)
 
     configs = []
+    pages = []
+    monkeypatch.delenv("UMBP_EMBEDDED_DRAM_PAGE_SIZE", raising=False)
 
     def create_client(config):
         configs.append(config)
+        pages.append(os.environ.get("UMBP_EMBEDDED_DRAM_PAGE_SIZE"))
         return SimpleNamespace(close=lambda: None)
 
     monkeypatch.setitem(
@@ -412,6 +419,8 @@ def test_mori_client_is_created_only_for_worker(monkeypatch, socket_dir):
             0.99,
             0.97,
         )
+        assert pages == [str(layout.object_size)]
+        assert "UMBP_EMBEDDED_DRAM_PAGE_SIZE" not in os.environ
     finally:
         worker.close()
 
@@ -966,3 +975,17 @@ def test_embedded_dram_watermarks_default_high_and_accept_overrides():
     assert _dram_watermarks(
         {"dram_high_watermark": 0.9, "dram_low_watermark": 0.7}
     ) == (0.9, 0.7)
+
+
+def test_embedded_page_size_is_the_object_size_when_groups_agree():
+    def layout(*regions):
+        return KVLayoutDescriptor(regions, RankTopology())
+
+    one_group = layout(KVRegion("a", 0, 64, 32, 0), KVRegion("b", 0, 128, 64, 32))
+    assert _embedded_page_size({}, one_group) == 96
+    same = layout(KVRegion("a", 0, 64, 48, 0), KVRegion("b", 1, 64, 48, 0))
+    assert _embedded_page_size({}, same) == 48
+    mixed = layout(KVRegion("a", 0, 64, 32, 0), KVRegion("b", 1, 128, 64, 0))
+    assert _embedded_page_size({}, mixed) is None
+    assert _embedded_page_size({"dram_page_size": 4096}, mixed) == 4096
+    assert _embedded_page_size({}, None) is None

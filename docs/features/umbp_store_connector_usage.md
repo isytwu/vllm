@@ -39,7 +39,8 @@ Set these options in `kv_connector_extra_config`:
 | `total_capacity_bytes` | | Pool size per engine, split evenly across its workers. Exclusive with `capacity_bytes`. |
 | `lookup_instance` | | Distinguishes independent engines serving the same model on one host. Data-parallel ranks are already distinguished. |
 | `lookup_dir` | `/tmp` | Directory of the per-worker lookup sockets. |
-| `dram_high_watermark`, `dram_low_watermark` | 0.99, 0.97 | Pool occupancy at which eviction starts and stops. MORI's own defaults (0.9, 0.7) keep a full pool under 80% occupied on average. |
+| `dram_high_watermark`, `dram_low_watermark` | 0.99, 0.97 | Pool occupancy at which eviction starts and stops. MORI's own defaults (0.9, 0.7) keep a full pool under 80% occupied on average. MORI evicts in the background, so a put fails while it finds less room than it needs: keep one step's stores (up to `max_num_batched_tokens` worth of blocks) within the pool above the high watermark. |
+| `dram_page_size` | The KV object size | Allocation unit of each worker's pool. By default it is one block's bytes on one worker when every KV cache group has the same object size, and MORI's default (64 KiB) otherwise; a `UMBP_EMBEDDED_DRAM_PAGE_SIZE` environment variable overrides both. Objects occupy whole pages. |
 | `dram_use_hugepages`, `dram_hugepage_size`, `dram_numa_node`, `dram_prefault` | MORI defaults | Allocation of each worker's pool. |
 
 ## Standalone mode
