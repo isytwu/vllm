@@ -346,8 +346,8 @@ class _SharedPoolWorkerHandle(_MoriWorkerHandle):
         self._last_refusal_log = float("-inf")
         self._storages: dict[int, torch.UntypedStorage] = {}
 
-    def _create_executor(self, max_workers: int) -> Executor:
-        return _DaemonTransferPool(max_workers, f"umbp-{self.mode}-transfer")
+    def _create_executor(self, max_workers: int, kind: str) -> Executor:
+        return _DaemonTransferPool(max_workers, f"umbp-{self.mode}-{kind}")
 
     def register_buffers(self, kv_caches: dict[str, torch.Tensor]) -> None:
         super().register_buffers(kv_caches)
@@ -481,7 +481,8 @@ class _SharedPoolWorkerHandle(_MoriWorkerHandle):
                 *self._store_deadlines.values(),
                 *self._load_deadlines.values(),
             ]
-        self._executor.shutdown(wait=False, cancel_futures=True)
+        for executor in (self._load_executor, self._store_executor):
+            executor.shutdown(wait=False, cancel_futures=True)
         # Running transfers get until their own deadlines; stalled ones get none.
         timeout = max([0.0, *(deadline - time.monotonic() for deadline in deadlines)])
         _, in_flight = wait_futures(futures, timeout=timeout)

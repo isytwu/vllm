@@ -482,13 +482,13 @@ def test_close_releases_the_client_after_cancelling_queued_transfers(
     assert started.wait(5)
     queued = worker.store([BlockTransferPlan("queued", 1)])
     queued_future = worker._futures[id(queued)]
-    shutdown = worker._executor.shutdown
+    shutdown = worker._store_executor.shutdown
 
     def shutdown_then_finish(*args, **kwargs):
         shutdown(*args, **kwargs)
         release.set()
 
-    monkeypatch.setattr(worker._executor, "shutdown", shutdown_then_finish)
+    monkeypatch.setattr(worker._store_executor, "shutdown", shutdown_then_finish)
     abandoned = len(_ABANDONED_STORAGES)
 
     worker.close()
@@ -535,9 +535,9 @@ def test_close_releases_the_client_kv_buffers_and_threads(server, role):
     else:
         worker_handle = runtime.create_worker_handle("ns", RankTopology(), None)
         assert isinstance(worker_handle, _StandaloneWorkerHandle)
-        executor = worker_handle._executor
-        assert isinstance(executor, _DaemonTransferPool)
-        threads = executor._threads
+        executors = (worker_handle._load_executor, worker_handle._store_executor)
+        assert all(isinstance(e, _DaemonTransferPool) for e in executors)
+        threads = [thread for e in executors for thread in e._threads]
         source = torch.zeros(16, dtype=torch.uint8)
         worker_handle.register_buffers({"layer0": source})
         storage = ref(source.untyped_storage())

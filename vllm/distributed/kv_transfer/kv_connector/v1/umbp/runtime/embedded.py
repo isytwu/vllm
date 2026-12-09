@@ -338,7 +338,10 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
         self._lookup_server: _MoriLookupServer | None = None
         self._registered_storages: set[int] = set()
         self._gpu_devices: set[int] = set()
-        self._executor = self._create_executor(max_workers)
+        # A load holds back its request's prefill, while a store only has to
+        # finish before its blocks are reused: stores must not queue ahead.
+        self._load_executor = self._create_executor(max_workers, "load")
+        self._store_executor = self._create_executor(max_workers, "store")
         self._job_lock = threading.Lock()
         self._futures: dict[int, Future[TransferJobState]] = {}
         self._store_deadlines: dict[int, float] = {}
@@ -347,10 +350,10 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
         self._layout = layout
         self._load_layouts: dict[int, _BlockLoadLayout] = {}
 
-    def _create_executor(self, max_workers: int) -> Executor:
+    def _create_executor(self, max_workers: int, kind: str) -> Executor:
         return ThreadPoolExecutor(
             max_workers=max_workers,
-            thread_name_prefix="umbp-embedded-transfer",
+            thread_name_prefix=f"umbp-embedded-{kind}",
         )
 
     def register_buffers(self, kv_caches: dict[str, torch.Tensor]) -> None:
@@ -534,7 +537,7 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
     ) -> TransferJobState:
         job = TransferJobState(plans, plan_bytes=plan_bytes)
         job.start()
-        future = self._executor.submit(self._load_sync, job, plans, range_args)
+        future = self._load_executor.submit(self._load_sync, job, plans, range_args)
         with self._job_lock:
             self._futures[id(job)] = future
         return job
@@ -613,7 +616,7 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
                 event = torch.Event()
                 event.record(torch.accelerator.current_stream())
                 ready_events.append(event)
-        future = self._executor.submit(
+        future = self._store_executor.submit(
             self._store_sync, job, plans, ready_events, range_args
         )
         with self._job_lock:
@@ -755,7 +758,8 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
         return ()
 
     def close(self) -> None:
-        self._executor.shutdown(wait=True, cancel_futures=True)
+        self._load_executor.shutdown(wait=True, cancel_futures=True)
+        self._store_executor.shutdown(wait=True, cancel_futures=True)
         if self._lookup_server is not None:
             self._lookup_server.close()
         for storage_ptr in self._registered_storages:
