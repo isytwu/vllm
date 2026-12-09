@@ -383,8 +383,8 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if l1_tokens > l2_tokens:
             self._l1_chosen.add(request.request_id)
             return l1_tokens, True
+        # The plan stays until allocation: the request may be asked again.
         self._l1_chosen.discard(request.request_id)
-        self._l1_reader.discard(request.request_id)
         return l2_tokens, l2_async
 
     def update_state_after_alloc(

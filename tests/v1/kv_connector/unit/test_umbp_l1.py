@@ -275,3 +275,20 @@ def test_reader_does_not_retry_l1_after_a_failed_read(monkeypatch):
     plan.finished("r")
     assert plan.lookup(request, 0) is None
     plan.close()
+
+
+def test_reader_keeps_a_miss_until_allocation(monkeypatch):
+    plan = reader.L1Reader(config(min_blocks=1), block_size=4, group_id=0)
+    plan.bind(CODEC)
+    calls = []
+    monkeypatch.setattr(plan, "_find", lambda wanted: calls.append(wanted))
+    request = Request("r", num_tokens=16, block_hashes=[hashed(i) for i in range(4)])
+    assert plan.lookup(request, 0) is None
+    deadline = time.monotonic() + 5
+    while (tokens := plan.lookup(request, 0)) is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert tokens == 0
+    # Asked again (e.g. while L2 still looks up): the answer stands.
+    assert plan.lookup(request, 0) == 0
+    assert len(calls) == 1
+    plan.close()

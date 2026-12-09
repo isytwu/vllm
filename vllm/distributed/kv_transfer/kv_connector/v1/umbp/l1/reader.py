@@ -45,11 +45,12 @@ class _Lookup:
 class _Plan:
     local_tokens: int
     num_tokens: int
-    found: _Found
+    # None: L1 has nothing for this request in this state.
+    found: _Found | None
 
     @property
     def num_blocks(self) -> int:
-        return len(self.found.rows)
+        return len(self.found.rows) if self.found is not None else 0
 
 
 class _ResolveClient:
@@ -151,7 +152,7 @@ class L1Reader:
             and plan.num_tokens == request.num_tokens
         ):
             # Asked again before allocation (e.g. while L2 still looks up):
-            # keep the plan rather than racing a new lookup against L2's.
+            # keep the answer rather than racing a new lookup against L2's.
             return plan.num_blocks * self._block_size
         if pending is None:
             keys = [
@@ -176,11 +177,10 @@ class L1Reader:
                 self._warned_at = now
                 logger.warning("UMBP L1 lookup failed request=%s: %r", rid, exc)
             found = None
-        if found is None or len(found.rows) < self._config.min_blocks:
-            self._plans.pop(rid, None)
-            return 0
-        self._plans[rid] = _Plan(local_tokens, request.num_tokens, found)
-        return len(found.rows) * self._block_size
+        if found is not None and len(found.rows) < self._config.min_blocks:
+            found = None
+        plan = self._plans[rid] = _Plan(local_tokens, request.num_tokens, found)
+        return plan.num_blocks * self._block_size
 
     def _find(self, keys: list[str]) -> _Found | None:
         local = self._local
@@ -217,7 +217,11 @@ class L1Reader:
     ) -> bool:
         """Turn the request's plan into a job; False if it no longer applies."""
         plan = self._plans.pop(request.request_id, None)
-        if plan is None or num_external_tokens != plan.num_blocks * self._block_size:
+        if (
+            plan is None
+            or plan.found is None
+            or num_external_tokens != plan.num_blocks * self._block_size
+        ):
             return False
         first = plan.local_tokens // self._block_size
         targets = block_ids[first : first + plan.num_blocks]
