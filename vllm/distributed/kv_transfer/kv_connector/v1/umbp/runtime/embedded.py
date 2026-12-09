@@ -45,6 +45,11 @@ _LOOKUP_TIMEOUT_S = 1.0
 _STORE_RETRIES = 2
 _STORE_RETRY_BACKOFF_S = 0.01
 
+# MORI's own defaults evict from 0.9 down to 0.7, so a full pool averages under
+# 80% occupancy; prefix reuse in agentic traffic falls steeply with capacity.
+_DEFAULT_DRAM_HIGH_WATERMARK = 0.99
+_DEFAULT_DRAM_LOW_WATERMARK = 0.97
+
 _RANK_KEY_PATTERN = re.compile(r":tp(\d+):pcp(\d+):dcp(\d+):pp(\d+):g\d+:")
 
 
@@ -767,11 +772,10 @@ def _configure_dram(client_config: Any, options: dict[str, Any]) -> None:
     """Apply embedded-only host-DRAM options to MORI's client config."""
     dram = client_config.dram
     dram.capacity_bytes = options.get("capacity_bytes", 64 * 1024**3)
+    dram.high_watermark, dram.low_watermark = _dram_watermarks(options)
     option_fields = {
         "dram_use_shared_memory": "use_shared_memory",
         "dram_shm_name": "shm_name",
-        "dram_high_watermark": "high_watermark",
-        "dram_low_watermark": "low_watermark",
         "dram_use_hugepages": "use_hugepages",
         "dram_hugepage_size": "hugepage_size",
         "dram_numa_node": "numa_node",
@@ -780,6 +784,13 @@ def _configure_dram(client_config: Any, options: dict[str, Any]) -> None:
     for option, field in option_fields.items():
         if option in options:
             setattr(dram, field, options[option])
+
+
+def _dram_watermarks(options: dict[str, Any]) -> tuple[float, float]:
+    return (
+        options.get("dram_high_watermark", _DEFAULT_DRAM_HIGH_WATERMARK),
+        options.get("dram_low_watermark", _DEFAULT_DRAM_LOW_WATERMARK),
+    )
 
 
 def _resolve_embedded_options(config: UMBPRuntimeConfig) -> dict[str, Any]:
@@ -799,9 +810,12 @@ def _resolve_embedded_options(config: UMBPRuntimeConfig) -> dict[str, Any]:
             type(options[name]) not in (int, float) or not 0 < options[name] <= 1
         ):
             raise ValueError(f"{name} must be in (0, 1]")
-    low, high = options.get("dram_low_watermark"), options.get("dram_high_watermark")
-    if low is not None and high is not None and low > high:
-        raise ValueError("dram_low_watermark must not exceed dram_high_watermark")
+    high, low = _dram_watermarks(options)
+    if low > high:
+        raise ValueError(
+            f"dram_low_watermark ({low}) must not exceed dram_high_watermark "
+            f"({high}); set both when lowering the high watermark"
+        )
     if "dram_numa_node" in options and (
         type(options["dram_numa_node"]) is not int or options["dram_numa_node"] < -1
     ):
@@ -870,16 +884,22 @@ class EmbeddedRuntime(IUMBPRuntime):
         client_config = UMBPConfig()
         _configure_dram(client_config, self.options)
         total = self.options.get("_configured_total_capacity_bytes")
+        dram = client_config.dram
         if total is None:
             logger.info(
-                "Embedded UMBP DRAM capacity: %.2f GiB per rank",
-                client_config.dram.capacity_bytes / 1024**3,
+                "Embedded UMBP DRAM capacity: %.2f GiB per rank, eviction %.2f -> %.2f",
+                dram.capacity_bytes / 1024**3,
+                dram.high_watermark,
+                dram.low_watermark,
             )
         else:
             logger.info(
-                "Embedded UMBP DRAM capacity: %.2f GiB total, %.2f GiB per rank",
+                "Embedded UMBP DRAM capacity: %.2f GiB total, %.2f GiB per rank, "
+                "eviction %.2f -> %.2f",
                 total / 1024**3,
-                client_config.dram.capacity_bytes / 1024**3,
+                dram.capacity_bytes / 1024**3,
+                dram.high_watermark,
+                dram.low_watermark,
             )
         return _MoriWorkerHandle(
             UMBPClient(client_config),
