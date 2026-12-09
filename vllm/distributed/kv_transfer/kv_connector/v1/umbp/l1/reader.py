@@ -44,6 +44,7 @@ class _Lookup:
 @dataclass(frozen=True)
 class _Plan:
     local_tokens: int
+    num_tokens: int
     found: _Found
 
     @property
@@ -142,6 +143,16 @@ class L1Reader:
         if last - first < self._config.min_blocks:
             self._plans.pop(rid, None)
             return 0
+        plan = self._plans.get(rid)
+        if (
+            pending is None
+            and plan is not None
+            and plan.local_tokens == local_tokens
+            and plan.num_tokens == request.num_tokens
+        ):
+            # Asked again before allocation (e.g. while L2 still looks up):
+            # keep the plan rather than racing a new lookup against L2's.
+            return plan.num_blocks * self._block_size
         if pending is None:
             keys = [
                 codec.key(block_hash, self._group_id)
@@ -168,7 +179,7 @@ class L1Reader:
         if found is None or len(found.rows) < self._config.min_blocks:
             self._plans.pop(rid, None)
             return 0
-        self._plans[rid] = _Plan(local_tokens, found)
+        self._plans[rid] = _Plan(local_tokens, request.num_tokens, found)
         return len(found.rows) * self._block_size
 
     def _find(self, keys: list[str]) -> _Found | None:

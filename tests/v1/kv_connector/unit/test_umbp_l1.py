@@ -267,6 +267,8 @@ def test_reader_does_not_retry_l1_after_a_failed_read(monkeypatch):
     while (tokens := plan.lookup(request, 0)) is None and time.monotonic() < deadline:
         time.sleep(0.01)
     assert tokens == 12
+    # Asked again before allocation: the same plan, no new lookup.
+    assert plan.lookup(request, 0) == 12
     assert plan.allocated(request, [0, 1, 2, 3], 12)
     # The read failed and vLLM rescheduled the request: no second L1 read.
     assert plan.lookup(request, 0) == 0
