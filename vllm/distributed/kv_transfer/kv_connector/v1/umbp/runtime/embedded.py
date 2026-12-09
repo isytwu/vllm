@@ -934,7 +934,7 @@ class EmbeddedRuntime(IUMBPRuntime):
         if total is None:
             logger.info(
                 "Embedded UMBP DRAM capacity: %.2f GiB per rank, eviction "
-                "%.2f -> %.2f, page %s",
+                "%g -> %g, page %s",
                 dram.capacity_bytes / 1024**3,
                 dram.high_watermark,
                 dram.low_watermark,
@@ -943,7 +943,7 @@ class EmbeddedRuntime(IUMBPRuntime):
         else:
             logger.info(
                 "Embedded UMBP DRAM capacity: %.2f GiB total, %.2f GiB per rank, "
-                "eviction %.2f -> %.2f, page %s",
+                "eviction %g -> %g, page %s",
                 total / 1024**3,
                 dram.capacity_bytes / 1024**3,
                 dram.high_watermark,
