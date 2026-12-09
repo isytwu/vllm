@@ -50,6 +50,11 @@ _STORE_RETRY_BACKOFF_S = 0.01
 _DEFAULT_DRAM_HIGH_WATERMARK = 0.99
 _DEFAULT_DRAM_LOW_WATERMARK = 0.97
 
+# MORI's embedded pool hands out whole pages, 64 KiB unless this says otherwise,
+# and reads it only from the environment. A block shard is rarely a multiple of
+# 64 KiB (MiniMax-M3.1 at TP2: 3,092,480 bytes, 1.7% short of 48 pages).
+_EMBEDDED_PAGE_SIZE_ENV = "UMBP_EMBEDDED_DRAM_PAGE_SIZE"
+
 _RANK_KEY_PATTERN = re.compile(r":tp(\d+):pcp(\d+):dcp(\d+):pp(\d+):g\d+:")
 
 
@@ -793,13 +798,49 @@ def _dram_watermarks(options: dict[str, Any]) -> tuple[float, float]:
     )
 
 
+def _embedded_page_size(
+    options: dict[str, Any], layout: KVLayoutDescriptor | None
+) -> int | None:
+    """The pool's page: the configured one, else the object size if only one."""
+    if "dram_page_size" in options:
+        return options["dram_page_size"]
+    if layout is None:
+        return None
+    object_sizes: dict[int, int] = {}
+    for region in layout.regions:
+        object_sizes[region.group_id] = (
+            object_sizes.get(region.group_id, 0) + region.block_bytes
+        )
+    sizes = set(object_sizes.values())
+    return sizes.pop() if len(sizes) == 1 else None
+
+
+@contextlib.contextmanager
+def _embedded_page_size_env(page_size: int | None):
+    """Set MORI's page size for one client; an operator's own setting wins."""
+    if page_size is None or _EMBEDDED_PAGE_SIZE_ENV in os.environ:
+        yield
+        return
+    # MORI reads it once, while it builds the client's pool.
+    os.environ[_EMBEDDED_PAGE_SIZE_ENV] = str(page_size)
+    try:
+        yield
+    finally:
+        os.environ.pop(_EMBEDDED_PAGE_SIZE_ENV, None)
+
+
 def _resolve_embedded_options(config: UMBPRuntimeConfig) -> dict[str, Any]:
     options = dict(config.options)
     if "capacity_bytes" in options and "total_capacity_bytes" in options:
         raise ValueError(
             "capacity_bytes and total_capacity_bytes are mutually exclusive"
         )
-    for name in ("capacity_bytes", "total_capacity_bytes", "dram_hugepage_size"):
+    for name in (
+        "capacity_bytes",
+        "total_capacity_bytes",
+        "dram_hugepage_size",
+        "dram_page_size",
+    ):
         if name in options and (type(options[name]) is not int or options[name] <= 0):
             raise ValueError(f"{name} must be a positive integer")
     for name in ("dram_use_shared_memory", "dram_use_hugepages", "dram_prefault"):
@@ -881,28 +922,36 @@ class EmbeddedRuntime(IUMBPRuntime):
                 "Embedded UMBP requires MORI built with BUILD_UMBP=ON"
             ) from exc
 
-        client_config = UMBPConfig()
-        _configure_dram(client_config, self.options)
+        page_size = _embedded_page_size(self.options, layout)
+        page = os.environ.get(_EMBEDDED_PAGE_SIZE_ENV, page_size)
+        page = f"{page} bytes" if page else "MORI's default"
+        with _embedded_page_size_env(page_size):
+            client_config = UMBPConfig()
+            _configure_dram(client_config, self.options)
+            client = UMBPClient(client_config)
         total = self.options.get("_configured_total_capacity_bytes")
         dram = client_config.dram
         if total is None:
             logger.info(
-                "Embedded UMBP DRAM capacity: %.2f GiB per rank, eviction %.2f -> %.2f",
+                "Embedded UMBP DRAM capacity: %.2f GiB per rank, eviction "
+                "%.2f -> %.2f, page %s",
                 dram.capacity_bytes / 1024**3,
                 dram.high_watermark,
                 dram.low_watermark,
+                page,
             )
         else:
             logger.info(
                 "Embedded UMBP DRAM capacity: %.2f GiB total, %.2f GiB per rank, "
-                "eviction %.2f -> %.2f",
+                "eviction %.2f -> %.2f, page %s",
                 total / 1024**3,
                 dram.capacity_bytes / 1024**3,
                 dram.high_watermark,
                 dram.low_watermark,
+                page,
             )
         return _MoriWorkerHandle(
-            UMBPClient(client_config),
+            client,
             namespace,
             topology,
             self.lookup_dir,
