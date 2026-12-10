@@ -86,6 +86,13 @@ def lender(monkeypatch):
     lender.close()
 
 
+def test_owner_without_a_pool_finishes_steps(lender):
+    # Workers report finished steps whether or not the owner has a pool.
+    lender.copied(0)
+    lender.copied(3)
+    assert "written_back" not in lender.stats
+
+
 def cache(lender, row: int, i: int) -> str:
     lender.on_cached(
         Block(row), make_block_hash_with_group_id(hashed(i), 0), num_tokens=None

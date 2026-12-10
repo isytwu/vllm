@@ -232,7 +232,8 @@ class L1Owner:
                     self._row_version.pop(row, None)
                     self._cooling.append((now, block))
                     moved += 1
-        self.stats["written_back"] += moved
+        if moved:
+            self.stats["written_back"] += moved
         self._return_cooled(now)
 
     def _return_cooled(self, now: float | None) -> None:
