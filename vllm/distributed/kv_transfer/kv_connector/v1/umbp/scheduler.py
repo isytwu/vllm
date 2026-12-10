@@ -284,6 +284,13 @@ class UMBPStoreConnectorScheduler:
         self.lazy_offload = self.store_enabled and bool(
             extra.get("lazy_offload", False)
         )
+        # The worker demotes what it loads; the lazy scan touches the copies
+        # still pooled when their GPU blocks near eviction.
+        self.demote_loaded = self.lazy_offload and bool(
+            extra.get("demote_loaded", False)
+        )
+        if self.demote_loaded and extra.get("mode", "embedded") != "embedded":
+            raise ValueError("demote_loaded requires embedded mode")
         self.enable_partial_hash_hits = bool(
             extra.get("enable_partial_hash_hits", False)
         )
@@ -1091,7 +1098,11 @@ class UMBPStoreConnectorScheduler:
         # Confirmed keys make this lookup small except for the periodic
         # recheck.
         try:
-            hits = list(self.runtime.lookup(keys))
+            hits = list(
+                self.runtime.lookup(keys, touch=True)
+                if self.demote_loaded
+                else self.runtime.lookup(keys)
+            )
         except Exception as exc:
             logger.warning("UMBP lazy residency lookup failed: %s", exc)
             return [], (), False

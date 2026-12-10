@@ -370,6 +370,8 @@ def test_bulk_load_falls_back_for_entire_mixed_batch(bulk_worker, special):
         ({"dram_hugepage_size": 0}, "positive integer"),
         ({"dram_page_size": 0}, "positive integer"),
         ({"capacity_bytes": 1024, "total_capacity_bytes": 4096}, "mutually exclusive"),
+        ({"demote_loaded": True}, "requires lazy_offload"),
+        ({"demote_loaded": 1, "lazy_offload": True}, "boolean"),
     ],
 )
 def test_runtime_config_rejects_invalid_embedded_dram_options(options, error):
@@ -480,6 +482,66 @@ def test_lookup_server_refuses_a_socket_another_engine_serves(socket_dir):
     finally:
         second.close()
         first.close()
+
+
+def test_touch_lookup_moves_only_the_keys_found(socket_dir):
+    touched: list[list[str]] = []
+    client = SimpleNamespace(
+        batch_exists=lambda keys: [key != "missing" for key in keys],
+        batch_touch=lambda keys: touched.append(list(keys)) or len(keys),
+        flush=lambda: True,
+        close=lambda: None,
+    )
+    worker = _MoriWorkerHandle(client, "touch", RankTopology(), socket_dir, 1, 5)
+    server = _MoriLookupServer(
+        _lookup_socket_path("touch", (0, 0, 0, 0), socket_dir, "dp0"), worker
+    )
+    server.start()
+    try:
+        scheduler = _MoriSchedulerHandle("touch", RankTopology(), socket_dir, "dp0")
+        assert scheduler.lookup(["a", "missing"]) == [True, False]
+        assert touched == []
+        assert scheduler.lookup(["a", "missing", "b"], touch=True) == [
+            True,
+            False,
+            True,
+        ]
+        assert touched == [["a", "b"]]
+    finally:
+        server.close()
+        worker.close()
+
+
+def test_demote_loaded_demotes_the_keys_a_load_completed(socket_dir):
+    demoted: list[list[str]] = []
+    client = SimpleNamespace(
+        batch_get_ranges_into_ptr=lambda keys, *_: [key != "missing" for key in keys],
+        batch_demote=lambda keys: demoted.append(list(keys)) or len(keys),
+        batch_touch=lambda keys: len(keys),
+        flush=lambda: True,
+        close=lambda: None,
+    )
+    handle = _MoriWorkerHandle(
+        client, "demote", RankTopology(), socket_dir, 1, 5, demote_loaded=True
+    )
+    try:
+        handle.wait(
+            handle.load([BlockTransferPlan("hit", 0), BlockTransferPlan("missing", 1)])
+        )
+        assert demoted == [["hit"]]
+    finally:
+        handle.close()
+
+
+@pytest.mark.parametrize("missing", ["batch_demote", "batch_touch"])
+def test_demote_loaded_requires_batch_demote_and_batch_touch(socket_dir, missing):
+    methods = {"batch_demote": lambda keys: 0, "batch_touch": lambda keys: 0}
+    del methods[missing]
+    client = SimpleNamespace(flush=lambda: True, close=lambda: None, **methods)
+    with pytest.raises(RuntimeError, match="batch_demote and batch_touch"):
+        _MoriWorkerHandle(
+            client, "demote", RankTopology(), socket_dir, 1, 5, demote_loaded=True
+        )
 
 
 def test_lookup_server_replaces_a_stale_socket_file(socket_dir):

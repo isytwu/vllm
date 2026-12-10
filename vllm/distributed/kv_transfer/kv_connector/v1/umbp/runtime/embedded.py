@@ -70,6 +70,8 @@ def _rank_namespace_from_key_prefix(prefix: str) -> tuple[int, int, int, int] | 
 class _LookupClient(Protocol):
     def batch_exists(self, keys: Sequence[str]) -> Sequence[bool]: ...
 
+    def touch_present(self, keys: Sequence[str]) -> Sequence[bool]: ...
+
     def clear(self) -> bool: ...
 
 
@@ -170,7 +172,10 @@ class _MoriLookupServer:
                             msgspec.json.encode(bool(self.client.clear())) + b"\n"
                         )
                         continue
-                    result = self.client.batch_exists(payload)
+                    if isinstance(payload, dict) and payload.get("op") == "touch":
+                        result = self.client.touch_present(payload["keys"])
+                    else:
+                        result = self.client.batch_exists(payload)
                     connection.sendall(
                         msgspec.json.encode([bool(value) for value in result]) + b"\n"
                     )
@@ -218,12 +223,15 @@ class _MoriSchedulerHandle(UMBPSchedulerHandle):
                 response += chunk
             return msgspec.json.decode(response or b"[]")
 
-    def lookup(self, keys: Sequence[str]) -> Sequence[bool | None]:
+    def lookup(self, keys: Sequence[str], touch: bool = False) -> Sequence[bool | None]:
+        def payload(subset: Sequence[str]) -> Any:
+            return {"op": "touch", "keys": list(subset)} if touch else subset
+
         unavailable: list[tuple[int, int, int, int]]
         if len(self._paths) == 1:
             rank, path = next(iter(self._paths.items()))
             try:
-                values = self._request(path, keys)
+                values = self._request(path, payload(keys))
                 if len(values) != len(keys):
                     raise ValueError("lookup returned an invalid result length")
                 return self._lookup_result(keys, [bool(value) for value in values], [])
@@ -251,7 +259,7 @@ class _MoriSchedulerHandle(UMBPSchedulerHandle):
         for rank, indexed_keys in keys_by_rank.items():
             path = self._paths[rank]
             try:
-                values = self._request(path, [key for _, key in indexed_keys])
+                values = self._request(path, payload([key for _, key in indexed_keys]))
                 if len(values) != len(indexed_keys):
                     raise ValueError("lookup returned an invalid result length")
                 for (index, _), value in zip(indexed_keys, values, strict=True):
@@ -264,7 +272,7 @@ class _MoriSchedulerHandle(UMBPSchedulerHandle):
             if not unrouted:
                 break
             try:
-                values = self._request(path, [key for _, key in unrouted])
+                values = self._request(path, payload([key for _, key in unrouted]))
                 for (index, _), value in zip(unrouted, values, strict=True):
                     result[index] = result[index] or bool(value)
             except (OSError, ValueError):
@@ -333,8 +341,18 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
         layout: KVLayoutDescriptor | None = None,
         lookup_instance: str = "",
         serve_lookups: bool = True,
+        demote_loaded: bool = False,
     ) -> None:
+        if demote_loaded and not all(
+            callable(getattr(client, name, None))
+            for name in ("batch_demote", "batch_touch")
+        ):
+            raise RuntimeError(
+                "demote_loaded requires MORI with UMBPClient.batch_demote and "
+                "batch_touch"
+            )
         self.client = client
+        self._demote_loaded = demote_loaded
         self._namespace = namespace
         self._topology = topology
         self._lookup_dir = lookup_dir
@@ -503,6 +521,14 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
     def batch_exists(self, keys: Sequence[str]) -> Sequence[bool]:
         return [bool(value) for value in self.client.batch_exists(keys)]
 
+    def touch_present(self, keys: Sequence[str]) -> Sequence[bool]:
+        """Look keys up and move those found to the recent end of eviction."""
+        present = self.batch_exists(keys)
+        found = [key for key, here in zip(keys, present, strict=True) if here]
+        if found:
+            self.client.batch_touch(found)
+        return present
+
     def clear(self) -> bool:
         return bool(self.client.clear())
 
@@ -581,6 +607,17 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
         )
         completed = [key for key, ok in zip(keys, results, strict=True) if ok]
         failed = [key for key, ok in zip(keys, results, strict=True) if not ok]
+        if completed and self._demote_loaded:
+            # The GPU serves these blocks while it keeps them, and the lazy
+            # scan touches whatever copy is left before the GPU evicts them.
+            try:
+                self.client.batch_demote(completed)
+            except Exception as exc:
+                logger.warning(
+                    "MORI UMBP demotion of %d loaded keys failed: %s",
+                    len(completed),
+                    exc,
+                )
         if completed:
             job.complete(completed)
         if failed:
@@ -843,9 +880,19 @@ def _resolve_embedded_options(config: UMBPRuntimeConfig) -> dict[str, Any]:
     ):
         if name in options and (type(options[name]) is not int or options[name] <= 0):
             raise ValueError(f"{name} must be a positive integer")
-    for name in ("dram_use_shared_memory", "dram_use_hugepages", "dram_prefault"):
+    for name in (
+        "dram_use_shared_memory",
+        "dram_use_hugepages",
+        "dram_prefault",
+        "demote_loaded",
+    ):
         if name in options and type(options[name]) is not bool:
             raise ValueError(f"{name} must be a boolean")
+    if options.get("demote_loaded") and not options.get("lazy_offload"):
+        raise ValueError(
+            "demote_loaded requires lazy_offload, which stores the blocks whose "
+            "demoted copies were evicted before the GPU evicts them"
+        )
     for name in ("dram_high_watermark", "dram_low_watermark"):
         if name in options and (
             type(options[name]) not in (int, float) or not 0 < options[name] <= 1
@@ -959,6 +1006,7 @@ class EmbeddedRuntime(IUMBPRuntime):
             float(self.options.get("timeout_ms", 30000)) / 1000,
             layout,
             lookup_instance=self.lookup_instance,
+            demote_loaded=self.options.get("demote_loaded", False),
         )
 
     @classmethod

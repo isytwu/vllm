@@ -18,11 +18,12 @@ from ..data import (
 
 
 class UMBPSchedulerHandle(Protocol):
-    def lookup(self, keys: Sequence[str]) -> Sequence[bool | None]:
+    def lookup(self, keys: Sequence[str], touch: bool = False) -> Sequence[bool | None]:
         """Return one answer per key.
 
         True is present and False is absent. None means the owning rank
-        could not be asked. None is not a miss.
+        could not be asked. None is not a miss. With touch, the keys found
+        also move to the recent end of the pool's eviction order.
         """
 
     def clear(self) -> bool:

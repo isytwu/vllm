@@ -227,6 +227,46 @@ def test_lazy_offload_rechecks_residency_after_the_pool_evicts(lazy_scheduler, c
     assert len(handle.queries) == 2
 
 
+class _TouchRecordingHandle(_SchedulerHandle):
+    def __init__(self, hits):
+        super().__init__(hits)
+        self.touches: list[bool] = []
+
+    def lookup(self, keys, touch=False):
+        self.touches.append(touch)
+        return super().lookup(keys)
+
+
+@pytest.mark.parametrize("demote", [False, True])
+def test_lazy_offload_touches_pooled_keys_with_demote_loaded(
+    lazy_scheduler, clock, demote
+):
+    handle = _TouchRecordingHandle({})
+    scheduler, pool = lazy_scheduler(handle, demote_loaded=demote)
+    request = _request("r", 2)
+    _finish(scheduler, pool, request)
+    handle.hits[_key(scheduler, request, 0)] = True
+
+    # Either way the pooled head stays where it is and the missing tail is stored.
+    metadata = _build(scheduler)
+    assert [plan.key for plan in metadata.store_plans] == [_key(scheduler, request, 1)]
+    assert handle.touches == [demote]
+    # Every recheck touches what the window still finds pooled.
+    complete_store(scheduler, metadata.store_event)
+    clock.now += umbp_scheduler._LAZY_RECHECK_S
+    _build(scheduler)
+    assert handle.touches == [demote, demote]
+
+
+def test_demote_loaded_requires_embedded_mode(lazy_scheduler):
+    with pytest.raises(ValueError, match="embedded mode"):
+        lazy_scheduler(
+            vllm_config=_vllm_config(
+                {"mode": "standalone", "lazy_offload": True, "demote_loaded": True}
+            )
+        )
+
+
 def test_lazy_offload_repairs_a_missing_nonzero_rank(lazy_scheduler, clock):
     topology = RankTopology(tp_size=2)
     codec = BlockIdentityCodec(UMBPNamespace("lazy"))

@@ -250,7 +250,9 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
                 f"{method} got no reply within {self._call_timeout_s:g}s"
             ) from None
 
-    def lookup(self, keys: Sequence[str]) -> Sequence[bool | None]:
+    def lookup(self, keys: Sequence[str], touch: bool = False) -> Sequence[bool | None]:
+        if touch:
+            raise NotImplementedError("standalone UMBP lookups cannot touch keys")
         if not keys:
             return []
         try:
