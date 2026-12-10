@@ -29,6 +29,10 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# How long a row moved to the host pool stays readable: a read resolved
+# through the row before the move starts up to about this much later.
+ROW_GRACE_S = 2.0
+
 
 class L1Owner:
     """Publish rows once their KV is written; retract them when evicted.
@@ -79,6 +83,8 @@ class L1Owner:
         self._withheld: dict[int, tuple[KVCacheBlock, int, list[str]]] = {}
         self._writebacks: list[tuple[int, int]] = []
         self._copying: deque[tuple[int, list[int]]] = deque()
+        # Rows whose keys moved to the pool, kept readable for ROW_GRACE_S.
+        self._cooling: deque[tuple[float, KVCacheBlock]] = deque()
         self._cached_now: dict[int, list[str]] = {}
         self._awaiting: deque[tuple[int, dict[int, list[str]]]] = deque()
         self._server = _ResolveServer(self, config.resolve_port)
@@ -138,13 +144,14 @@ class L1Owner:
         return False
 
     def admission_reserve(self) -> int:
-        return self._max_withheld - len(self._withheld)
+        return self._max_withheld - len(self._withheld) - len(self._cooling)
 
     @contextmanager
     def reset_scope(self) -> Iterator[bool]:
         # Withheld rows may still be copied; they must return before a reset.
         ready = not self._withheld
         if ready:
+            self._return_cooled(None)
             self.reset()
         yield ready
 
@@ -190,19 +197,24 @@ class L1Owner:
             self._logged_at = now
             if self._num_slots:
                 logger.info(
-                    "UMBP L1 owner: %s, pool %d/%d slots, %d rows withheld",
+                    "UMBP L1 owner: %s, pool %d/%d slots, %d rows withheld, "
+                    "%d cooling",
                     self.stats,
                     len(self._slots),
                     self._num_slots,
                     len(self._withheld),
+                    len(self._cooling),
                 )
             else:
                 logger.info("UMBP L1 owner: %s", self.stats)
 
     def copied(self, step: int) -> None:
         """Every worker finished the pool copies of steps up to `step`: move
-        the keys to their slots and return the rows."""
-        returned: list[KVCacheBlock] = []
+        the keys to their slots. The rows keep their tags for ROW_GRACE_S, as
+        reads resolved through them may still start, then go back to the
+        block pool."""
+        now = time.monotonic()
+        moved = 0
         while self._copying and self._copying[0][0] <= step:
             _, rows = self._copying.popleft()
             with self._lock:
@@ -218,11 +230,24 @@ class L1Owner:
                         if self._hbm.get(name, (None, 0))[0] == row:
                             del self._hbm[name]
                     self._row_version.pop(row, None)
-                    # Before the pool hands the row out again.
-                    self._tags.clear(row)
-                    returned.append(block)
+                    self._cooling.append((now, block))
+                    moved += 1
+        self.stats["written_back"] += moved
+        self._return_cooled(now)
+
+    def _return_cooled(self, now: float | None) -> None:
+        """Return the rows moved to the pool ROW_GRACE_S before `now` (all
+        rows if None)."""
+        returned: list[KVCacheBlock] = []
+        with self._lock:
+            while self._cooling and (
+                now is None or now - self._cooling[0][0] >= ROW_GRACE_S
+            ):
+                _, block = self._cooling.popleft()
+                # Before the pool hands the row out again.
+                self._tags.clear(block.block_id)
+                returned.append(block)
         if returned:
-            self.stats["written_back"] += len(returned)
             assert self._block_pool is not None
             self._block_pool.return_withheld(returned)
 
@@ -248,7 +273,8 @@ class L1Owner:
         keys = [name for name in self._row_keys.get(row, ()) if name not in self._pool]
         if not keys:
             return False
-        slot = self._take_slot() if len(self._withheld) < self._max_withheld else None
+        away = len(self._withheld) + len(self._cooling)
+        slot = self._take_slot() if away < self._max_withheld else None
         if slot is None:
             self.stats["not_written_back"] += 1
             return False

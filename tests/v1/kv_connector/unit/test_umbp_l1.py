@@ -317,6 +317,7 @@ def test_read_resolves_its_keys_again(monkeypatch):
             return self.reply
 
     io = transfer.L1Transfer.__new__(transfer.L1Transfer)
+    io._timing = transfer._Timing()
     # The first row moved to pool slot 2 (row 18 of 16 + 2); the third is gone.
     io._resolver = Resolver(reader.ResolveReply("inc", [18, 4], [70, 8]))
     current = io._current(job)
@@ -328,6 +329,7 @@ def test_read_resolves_its_keys_again(monkeypatch):
     assert io._current(job) is job
     io._resolver = Resolver(None)
     assert io._current(job) is job
+    assert io._timing.unresolved == 2
 
 
 def test_copied_step_waits_for_every_earlier_copy():
@@ -351,6 +353,7 @@ def test_copied_step_waits_for_every_earlier_copy():
 @pytest.fixture
 def pooled(monkeypatch):
     monkeypatch.setattr(owner, "MasterPublisher", FakePublisher)
+    monkeypatch.setattr(owner, "ROW_GRACE_S", 0.0)
     lender = owner.L1Owner(config(), engine_id=uuid4().hex, num_blocks=16, num_slots=2)
     lender.bind(CODEC, [])
     lender.bind_block_pool(FakeBlockPool())
@@ -393,6 +396,23 @@ def test_pool_withholds_an_evicted_row_until_its_copy_is_done(pooled):
     assert pooled.admission_reserve() == reserve
     assert key in pooled._publisher.held
     assert pooled.stats["written_back"] == 1
+
+
+def test_row_moved_to_the_pool_stays_readable_for_a_while(pooled, monkeypatch):
+    monkeypatch.setattr(owner, "ROW_GRACE_S", 60.0)
+    key = publish(pooled, 0, {3: 7})[3]
+    old = pooled.resolve(ResolveRequest([key])).versions[0]
+    write_back(pooled, 1, 3)
+    reserve = pooled.admission_reserve()
+    pooled.copied(1)
+    # New reads go to the slot; one resolved through the row still validates.
+    assert pooled.resolve(ResolveRequest([key])).rows[0] >= 16
+    assert pooled._tags.array[3] == old
+    assert pooled._block_pool.returned == []
+    assert pooled.admission_reserve() == reserve
+    pooled._return_cooled(None)
+    assert pooled._tags.array[3] == 0
+    assert [b.block_id for b in pooled._block_pool.returned] == [3]
 
 
 def test_pool_evicts_its_least_recently_resolved_slot(pooled):

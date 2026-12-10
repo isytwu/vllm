@@ -51,7 +51,7 @@ QPS_PER_TRANSFER = 4
 MAX_ROWS_PER_JOB = 1 << 15
 POLL_S = 1e-4
 # A read resolves its keys again first; past this the lookup's rows are used.
-RESOLVE_TIMEOUT_S = 0.5
+RESOLVE_TIMEOUT_S = 2.0
 HUGE_PAGE_BYTES = 2 << 20
 
 
@@ -253,7 +253,7 @@ class _Timing:
         self._clear()
 
     def _clear(self) -> None:
-        self.jobs = self.blocks = self.skipped = 0
+        self.jobs = self.blocks = self.skipped = self.unresolved = 0
         self.wait_sum = self.wait_max = self.read_sum = self.read_max = 0.0
 
     def add(self, wait: float, read: float, blocks: int, skipped: int) -> None:
@@ -271,7 +271,8 @@ class _Timing:
             return None
         self._logged_at = now
         line = (
-            f"{self.jobs} jobs, {self.blocks} blocks, {self.skipped} skipped "
+            f"{self.jobs} jobs ({self.unresolved} read as planned: no fresh resolve), "
+            f"{self.blocks} blocks, {self.skipped} skipped "
             f"before reading; wait {1e3 * self.wait_sum / self.jobs:.1f} / "
             f"{1e3 * self.wait_max:.1f} ms, read {1e3 * self.read_sum / self.jobs:.1f}"
             f" / {1e3 * self.read_max:.1f} ms (mean / max)"
@@ -696,6 +697,7 @@ class L1Transfer:
             self._resolver = _ResolveClient(RESOLVE_TIMEOUT_S)
         reply = self._resolver.call(endpoint, ResolveRequest(list(job.keys)))
         if reply is None or reply.incarnation != job.incarnation:
+            self._timing.unresolved += 1
             return job
         return dataclasses.replace(
             job,
