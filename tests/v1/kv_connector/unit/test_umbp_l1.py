@@ -332,6 +332,29 @@ def test_read_resolves_its_keys_again(monkeypatch):
     assert io._timing.unresolved == 2
 
 
+def test_l1_targets_are_not_zeroed_and_reads_wait_only_for_block_copies():
+    from types import SimpleNamespace
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.umbp.connector import (
+        UMBPStoreConnector,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.umbp.l1.messages import (
+        L1StepMetadata,
+    )
+
+    l1 = L1StepMetadata(
+        0, jobs=[L1Job("r", "n", "i", ((0, 9, 2), (0, 8, 3)), (1, 1), ("a", "b"))]
+    )
+    output = SimpleNamespace(
+        new_block_ids_to_zero=[1, 2, 3, 4],
+        kv_cache_block_copies=[SimpleNamespace(dst_block_id=7)],
+    )
+    assert UMBPStoreConnector._keep_stream_off_l1_targets(output, l1) is False
+    assert output.new_block_ids_to_zero == [1, 4]
+    output.kv_cache_block_copies = [SimpleNamespace(dst_block_id=3)]
+    assert UMBPStoreConnector._keep_stream_off_l1_targets(output, l1) is True
+
+
 def test_copied_step_waits_for_every_earlier_copy():
     class Event:
         def __init__(self, done):

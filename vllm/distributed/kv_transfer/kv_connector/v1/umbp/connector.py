@@ -474,10 +474,32 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 for request_id in scheduler_output.finished_req_ids:
                     self._l1_reader.finished(request_id)
                 l1.jobs, l1.owners = self._l1_reader.take()
+                if l1.jobs:
+                    l1.fence = self._keep_stream_off_l1_targets(scheduler_output, l1)
             if self._l1_owner is not None:
                 l1.writebacks = self._l1_owner.end_schedule(step)
             meta.l1 = l1
         return meta
+
+    @staticmethod
+    def _keep_stream_off_l1_targets(
+        scheduler_output: SchedulerOutput, l1: L1StepMetadata
+    ) -> bool:
+        """Whether this step's compute-stream work still writes a block an L1
+        read writes, after dropping the read targets from block zeroing: a read
+        writes every byte of its targets, and a failed one is recomputed whole.
+        Blocks allocated now carry no writes from earlier steps (as MoRIIO's
+        reads rely on), so otherwise reads need not wait for the stream."""
+        targets = {target for job in l1.jobs for _, _, target in job.blocks}
+        zeroed = scheduler_output.new_block_ids_to_zero
+        if zeroed:
+            scheduler_output.new_block_ids_to_zero = [
+                block for block in zeroed if block not in targets
+            ] or None
+        copied = {
+            copy.dst_block_id for copy in scheduler_output.kv_cache_block_copies or ()
+        }
+        return not copied.isdisjoint(targets)
 
     def request_finished(
         self, request: Request, block_ids: list[int]

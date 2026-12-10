@@ -468,9 +468,11 @@ class L1Transfer:
             self._copy_to_pool(metadata.step, metadata.writebacks)
         if not metadata.jobs:
             return
-        # Targets may still be written by an earlier step still in flight.
-        fence = torch.cuda.Event()
-        fence.record()
+        # Only work this step queued (block copies) may still write targets.
+        fence = None
+        if metadata.fence:
+            fence = torch.cuda.Event()
+            fence.record()
         now = time.monotonic()
         for job in metadata.jobs:
             owner = self._owners.get(job.node_id)
@@ -759,7 +761,7 @@ class L1Transfer:
             num_rows = None
             current = None
             try:
-                while not fence.query():
+                while fence is not None and not fence.query():
                     time.sleep(POLL_S)
                 started = time.monotonic()
                 session = self._session(job, owner)

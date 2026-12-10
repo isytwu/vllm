@@ -79,3 +79,6 @@ class L1StepMetadata:
     owners: dict[str, OwnerInfo] = field(default_factory=dict)
     # Owners: (HBM row, pool slot) copies of rows withheld from the block pool.
     writebacks: list[tuple[int, int]] = field(default_factory=list)
+    # Readers: this step's compute-stream work writes some read targets (block
+    # copies), so the reads wait for the stream first.
+    fence: bool = False
