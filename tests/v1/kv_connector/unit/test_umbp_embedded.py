@@ -6,7 +6,6 @@ import importlib.util
 import os
 import sys
 import threading
-import time
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -980,32 +979,21 @@ def test_embedded_dram_watermarks_default_high_and_accept_overrides():
     ) == (0.9, 0.7)
 
 
-def test_exclusive_offload_removes_loaded_keys_after_the_lookup_lease(socket_dir):
+def test_exclusive_offload_removes_loaded_keys_before_the_load_completes(socket_dir):
     removed: list[list[str]] = []
-    done = threading.Event()
-
-    def remove(keys):
-        removed.append(list(keys))
-        done.set()
-        return len(keys)
-
     client = SimpleNamespace(
         batch_get_ranges_into_ptr=lambda keys, *_: [key != "missing" for key in keys],
-        batch_remove=remove,
+        batch_remove=lambda keys: removed.append(list(keys)) or len(keys),
         flush=lambda: True,
         close=lambda: None,
     )
     handle = _MoriWorkerHandle(
-        client, "exclusive", RankTopology(), socket_dir, 1, 5, remove_loaded_after_s=0.2
+        client, "exclusive", RankTopology(), socket_dir, 1, 5, remove_loaded=True
     )
     try:
-        started = time.monotonic()
         handle.wait(
             handle.load([BlockTransferPlan("hit", 0), BlockTransferPlan("missing", 1)])
         )
-        assert not removed
-        assert done.wait(5)
-        assert time.monotonic() - started >= 0.2
         assert removed == [["hit"]]
     finally:
         handle.close()
@@ -1015,14 +1003,43 @@ def test_exclusive_offload_requires_batch_remove(socket_dir):
     client = SimpleNamespace(flush=lambda: True, close=lambda: None)
     with pytest.raises(RuntimeError, match="batch_remove"):
         _MoriWorkerHandle(
-            client,
-            "exclusive",
-            RankTopology(),
-            socket_dir,
-            1,
-            5,
-            remove_loaded_after_s=1,
+            client, "exclusive", RankTopology(), socket_dir, 1, 5, remove_loaded=True
         )
+
+
+def test_exclusive_offload_turns_mori_lookup_leases_off(monkeypatch, socket_dir):
+    options = {
+        "capacity_bytes": 1024,
+        "lookup_dir": socket_dir,
+        "lazy_offload": True,
+        "exclusive_offload": True,
+    }
+    monkeypatch.setenv("UMBP_LOOKUP_LEASE_MS", "5000")
+    with pytest.raises(ValueError, match="UMBP_LOOKUP_LEASE_MS"):
+        EmbeddedRuntime.from_config(UMBPRuntimeConfig("embedded", options))
+    monkeypatch.delenv("UMBP_LOOKUP_LEASE_MS")
+
+    leases = []
+
+    def create_client(config):
+        leases.append(os.environ.get("UMBP_LOOKUP_LEASE_MS"))
+        return SimpleNamespace(batch_remove=lambda keys: 0, close=lambda: None)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "mori.cpp",
+        SimpleNamespace(
+            UMBPClient=create_client,
+            UMBPConfig=lambda: SimpleNamespace(dram=SimpleNamespace()),
+        ),
+    )
+    runtime = EmbeddedRuntime.from_config(UMBPRuntimeConfig("embedded", options))
+    worker = runtime.create_worker_handle("exclusive", RankTopology(), None)
+    try:
+        assert leases == ["0"]
+        assert "UMBP_LOOKUP_LEASE_MS" not in os.environ
+    finally:
+        worker.close()
 
 
 def test_embedded_page_size_is_the_object_size_when_groups_agree():

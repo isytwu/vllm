@@ -10,7 +10,6 @@ import os
 import socket
 import threading
 import time
-from collections import deque
 from collections.abc import Iterable, Sequence
 from concurrent.futures import Executor, Future, ThreadPoolExecutor, TimeoutError
 from functools import lru_cache
@@ -57,9 +56,9 @@ _DEFAULT_DRAM_LOW_WATERMARK = 0.97
 _EMBEDDED_PAGE_SIZE_ENV = "UMBP_EMBEDDED_DRAM_PAGE_SIZE"
 
 # MORI keeps a key it has just found for a lookup from eviction and from
-# removal for this long (5 s unless set), and every load follows a lookup.
+# removal (5 s unless set; read once per pool), and every load follows a
+# lookup, so removing a load's keys needs the lease off.
 _LOOKUP_LEASE_ENV = "UMBP_LOOKUP_LEASE_MS"
-_DEFAULT_LOOKUP_LEASE_S = 5.0
 
 _RANK_KEY_PATTERN = re.compile(r":tp(\d+):pcp(\d+):dcp(\d+):pp(\d+):g\d+:")
 
@@ -327,65 +326,6 @@ _StoreArgs = tuple[
 ]
 
 
-def _lookup_lease_s() -> float:
-    try:
-        return int(os.environ[_LOOKUP_LEASE_ENV]) / 1000
-    except (KeyError, ValueError):
-        return _DEFAULT_LOOKUP_LEASE_S
-
-
-class _DeferredRemover:
-    """Removes loaded keys from the pool once their lookup lease has run out."""
-
-    def __init__(self, client: Any, delay_s: float) -> None:
-        self._client = client
-        self._delay_s = delay_s
-        self._queue: deque[tuple[float, list[str]]] = deque()
-        self._cond = threading.Condition()
-        self._closed = False
-        self._thread = threading.Thread(
-            target=self._run, name="umbp-embedded-remove", daemon=True
-        )
-        self._thread.start()
-
-    def schedule(self, keys: list[str]) -> None:
-        with self._cond:
-            self._queue.append((time.monotonic() + self._delay_s, keys))
-            self._cond.notify()
-
-    def _run(self) -> None:
-        while True:
-            with self._cond:
-                while not self._closed:
-                    if self._queue:
-                        wait_s = self._queue[0][0] - time.monotonic()
-                        if wait_s <= 0:
-                            break
-                    else:
-                        wait_s = None
-                    self._cond.wait(wait_s)
-                if self._closed:
-                    return
-                now = time.monotonic()
-                due: list[str] = []
-                while self._queue and self._queue[0][0] <= now:
-                    due.extend(self._queue.popleft()[1])
-            try:
-                freed = self._client.batch_remove(due)
-            except Exception as exc:
-                logger.warning(
-                    "MORI UMBP removal of %d loaded keys failed: %s", len(due), exc
-                )
-                continue
-            logger.debug("MORI UMBP removed %d of %d loaded keys", freed, len(due))
-
-    def close(self) -> None:
-        with self._cond:
-            self._closed = True
-            self._cond.notify()
-        self._thread.join(timeout=2)
-
-
 class _MoriWorkerHandle(UMBPWorkerHandle):
     def __init__(
         self,
@@ -398,16 +338,14 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
         layout: KVLayoutDescriptor | None = None,
         lookup_instance: str = "",
         serve_lookups: bool = True,
-        remove_loaded_after_s: float | None = None,
+        remove_loaded: bool = False,
     ) -> None:
+        if remove_loaded and not callable(getattr(client, "batch_remove", None)):
+            raise RuntimeError(
+                "exclusive_offload requires MORI with UMBPClient.batch_remove"
+            )
         self.client = client
-        self._remover: _DeferredRemover | None = None
-        if remove_loaded_after_s is not None:
-            if not callable(getattr(client, "batch_remove", None)):
-                raise RuntimeError(
-                    "exclusive_offload requires MORI with UMBPClient.batch_remove"
-                )
-            self._remover = _DeferredRemover(client, remove_loaded_after_s)
+        self._remove_loaded = remove_loaded
         self._namespace = namespace
         self._topology = topology
         self._lookup_dir = lookup_dir
@@ -654,10 +592,18 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
         )
         completed = [key for key, ok in zip(keys, results, strict=True) if ok]
         failed = [key for key, ok in zip(keys, results, strict=True) if not ok]
-        if completed and self._remover is not None:
-            # The GPU now holds these blocks; a lazy store puts them back
+        if completed and self._remove_loaded:
+            # The GPU holds these blocks now, and the scheduler cannot look
+            # them up before the job completes; a lazy store puts them back
             # when the GPU evicts them.
-            self._remover.schedule(completed)
+            try:
+                self.client.batch_remove(completed)
+            except Exception as exc:
+                logger.warning(
+                    "MORI UMBP removal of %d loaded keys failed: %s",
+                    len(completed),
+                    exc,
+                )
         if completed:
             job.complete(completed)
         if failed:
@@ -838,8 +784,6 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
 
     def close(self) -> None:
         self._executor.shutdown(wait=True, cancel_futures=True)
-        if self._remover is not None:
-            self._remover.close()
         if self._lookup_server is not None:
             self._lookup_server.close()
         for storage_ptr in self._registered_storages:
@@ -895,17 +839,17 @@ def _embedded_page_size(
 
 
 @contextlib.contextmanager
-def _embedded_page_size_env(page_size: int | None):
-    """Set MORI's page size for one client; an operator's own setting wins."""
-    if page_size is None or _EMBEDDED_PAGE_SIZE_ENV in os.environ:
-        yield
-        return
-    # MORI reads it once, while it builds the client's pool.
-    os.environ[_EMBEDDED_PAGE_SIZE_ENV] = str(page_size)
+def _client_env(values: dict[str, str]):
+    """Set MORI variables for one client; an operator's own setting wins."""
+    # MORI reads these once, while it builds the client's pool.
+    added = [name for name in values if name not in os.environ]
+    for name in added:
+        os.environ[name] = values[name]
     try:
         yield
     finally:
-        os.environ.pop(_EMBEDDED_PAGE_SIZE_ENV, None)
+        for name in added:
+            os.environ.pop(name, None)
 
 
 def _resolve_embedded_options(config: UMBPRuntimeConfig) -> dict[str, Any]:
@@ -930,11 +874,17 @@ def _resolve_embedded_options(config: UMBPRuntimeConfig) -> dict[str, Any]:
     ):
         if name in options and type(options[name]) is not bool:
             raise ValueError(f"{name} must be a boolean")
-    if options.get("exclusive_offload") and not options.get("lazy_offload"):
-        raise ValueError(
-            "exclusive_offload requires lazy_offload: a block removed after its "
-            "load is stored again only when the GPU evicts it"
-        )
+    if options.get("exclusive_offload"):
+        if not options.get("lazy_offload"):
+            raise ValueError(
+                "exclusive_offload requires lazy_offload: a block removed after "
+                "its load is stored again only when the GPU evicts it"
+            )
+        if os.environ.get(_LOOKUP_LEASE_ENV, "0") != "0":
+            raise ValueError(
+                f"exclusive_offload removes keys right after their lookup, which "
+                f"{_LOOKUP_LEASE_ENV} forbids; leave it unset or set it to 0"
+            )
     for name in ("dram_high_watermark", "dram_low_watermark"):
         if name in options and (
             type(options[name]) not in (int, float) or not 0 < options[name] <= 1
@@ -1014,7 +964,11 @@ class EmbeddedRuntime(IUMBPRuntime):
         page_size = _embedded_page_size(self.options, layout)
         page = os.environ.get(_EMBEDDED_PAGE_SIZE_ENV, page_size)
         page = f"{page} bytes" if page else "MORI's default"
-        with _embedded_page_size_env(page_size):
+        exclusive = bool(self.options.get("exclusive_offload"))
+        env = {_EMBEDDED_PAGE_SIZE_ENV: str(page_size)} if page_size else {}
+        if exclusive:
+            env[_LOOKUP_LEASE_ENV] = "0"
+        with _client_env(env):
             client_config = UMBPConfig()
             _configure_dram(client_config, self.options)
             client = UMBPClient(client_config)
@@ -1048,11 +1002,7 @@ class EmbeddedRuntime(IUMBPRuntime):
             float(self.options.get("timeout_ms", 30000)) / 1000,
             layout,
             lookup_instance=self.lookup_instance,
-            remove_loaded_after_s=(
-                _lookup_lease_s() + 1.0
-                if self.options.get("exclusive_offload")
-                else None
-            ),
+            remove_loaded=exclusive,
         )
 
     @classmethod
