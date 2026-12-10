@@ -6,6 +6,7 @@ import importlib.util
 import os
 import sys
 import threading
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -369,6 +370,8 @@ def test_bulk_load_falls_back_for_entire_mixed_batch(bulk_worker, special):
         ({"dram_numa_node": -2}, ">= -1"),
         ({"dram_hugepage_size": 0}, "positive integer"),
         ({"dram_page_size": 0}, "positive integer"),
+        ({"exclusive_offload": True}, "requires lazy_offload"),
+        ({"exclusive_offload": 1, "lazy_offload": True}, "boolean"),
         ({"capacity_bytes": 1024, "total_capacity_bytes": 4096}, "mutually exclusive"),
     ],
 )
@@ -975,6 +978,51 @@ def test_embedded_dram_watermarks_default_high_and_accept_overrides():
     assert _dram_watermarks(
         {"dram_high_watermark": 0.9, "dram_low_watermark": 0.7}
     ) == (0.9, 0.7)
+
+
+def test_exclusive_offload_removes_loaded_keys_after_the_lookup_lease(socket_dir):
+    removed: list[list[str]] = []
+    done = threading.Event()
+
+    def remove(keys):
+        removed.append(list(keys))
+        done.set()
+        return len(keys)
+
+    client = SimpleNamespace(
+        batch_get_ranges_into_ptr=lambda keys, *_: [key != "missing" for key in keys],
+        batch_remove=remove,
+        flush=lambda: True,
+        close=lambda: None,
+    )
+    handle = _MoriWorkerHandle(
+        client, "exclusive", RankTopology(), socket_dir, 1, 5, remove_loaded_after_s=0.2
+    )
+    try:
+        started = time.monotonic()
+        handle.wait(
+            handle.load([BlockTransferPlan("hit", 0), BlockTransferPlan("missing", 1)])
+        )
+        assert not removed
+        assert done.wait(5)
+        assert time.monotonic() - started >= 0.2
+        assert removed == [["hit"]]
+    finally:
+        handle.close()
+
+
+def test_exclusive_offload_requires_batch_remove(socket_dir):
+    client = SimpleNamespace(flush=lambda: True, close=lambda: None)
+    with pytest.raises(RuntimeError, match="batch_remove"):
+        _MoriWorkerHandle(
+            client,
+            "exclusive",
+            RankTopology(),
+            socket_dir,
+            1,
+            5,
+            remove_loaded_after_s=1,
+        )
 
 
 def test_embedded_page_size_is_the_object_size_when_groups_agree():
