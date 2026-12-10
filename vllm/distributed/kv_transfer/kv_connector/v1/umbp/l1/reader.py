@@ -35,6 +35,7 @@ class _Found:
     incarnation: str
     rows: list[int]
     versions: list[int]
+    keys: list[str]
 
 
 @dataclass
@@ -216,7 +217,13 @@ class L1Reader:
         if reply.owner is not None:
             with self._owners_lock:
                 self._owners[best_node] = reply.owner
-        return _Found(best_node, reply.incarnation, reply.rows, reply.versions)
+        return _Found(
+            best_node,
+            reply.incarnation,
+            reply.rows,
+            reply.versions,
+            keys[: len(reply.rows)],
+        )
 
     def allocated(
         self, request: Request, block_ids: list[int], num_external_tokens: int
@@ -252,6 +259,7 @@ class L1Reader:
                     for row, target in zip(found.rows, targets, strict=True)
                 ),
                 tuple(found.versions),
+                tuple(found.keys),
             )
         )
         self.stats["planned_blocks"] += plan.num_blocks

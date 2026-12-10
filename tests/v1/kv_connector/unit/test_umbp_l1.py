@@ -303,6 +303,33 @@ def test_pool_keeps_a_block_outermost_layout_packed():
     assert transfer.copy_runs(hbm, pool) == [(0, 0, 48, 48)]
 
 
+def test_read_resolves_its_keys_again(monkeypatch):
+    node = index.owner_node_id("a", "inc", "127.0.0.1:1")
+    job = L1Job("r", node, "inc", ((0, 3, 10), (0, 4, 11), (0, 5, 12)), (7, 8, 9),
+                ("k3", "k4", "k5"))
+
+    class Resolver:
+        def __init__(self, reply):
+            self.reply, self.asked = reply, []
+
+        def call(self, endpoint, request):
+            self.asked.append((endpoint, request.keys))
+            return self.reply
+
+    io = transfer.L1Transfer.__new__(transfer.L1Transfer)
+    # The first row moved to pool slot 2 (row 18 of 16 + 2); the third is gone.
+    io._resolver = Resolver(reader.ResolveReply("inc", [18, 4], [70, 8]))
+    current = io._current(job)
+    assert io._resolver.asked == [("127.0.0.1:1", ["k3", "k4", "k5"])]
+    assert current.blocks == ((0, 18, 10), (0, 4, 11))
+    assert current.versions == (70, 8)
+    # An owner that restarted or does not answer leaves the job as planned.
+    io._resolver = Resolver(reader.ResolveReply("other", [3], [7]))
+    assert io._current(job) is job
+    io._resolver = Resolver(None)
+    assert io._current(job) is job
+
+
 def test_copied_step_waits_for_every_earlier_copy():
     class Event:
         def __init__(self, done):
@@ -429,7 +456,7 @@ def test_reset_waits_for_withheld_rows(pooled):
 def test_reader_does_not_retry_l1_after_a_failed_read(monkeypatch):
     node = index.owner_node_id("a", "inc", "127.0.0.1:1")
     info = OwnerInfo(node, "inc", [])
-    found = reader._Found(node, "inc", [7, 8, 9], [1, 2, 3])
+    found = reader._Found(node, "inc", [7, 8, 9], [1, 2, 3], ["a", "b", "c"])
     plan = reader.L1Reader(config(min_blocks=1), block_size=4, group_id=0)
     plan.bind(CODEC)
     monkeypatch.setattr(plan, "_find", lambda wanted: found)

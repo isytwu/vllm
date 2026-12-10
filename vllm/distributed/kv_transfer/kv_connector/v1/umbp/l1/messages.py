@@ -64,6 +64,9 @@ class L1Job:
     # (cache group, owner row, local block); validated in this order.
     blocks: tuple[tuple[int, int, int], ...]
     versions: tuple[int, ...]
+    # The blocks' keys: workers resolve them again right before reading, since
+    # a row can be evicted or moved to the host pool after the lookup.
+    keys: tuple[str, ...] = ()
 
 
 @dataclass

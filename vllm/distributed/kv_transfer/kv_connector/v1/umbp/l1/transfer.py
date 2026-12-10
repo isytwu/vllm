@@ -6,6 +6,7 @@ and owners' copies of evicted rows into their host pool."""
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import mmap
 import queue
 import threading
@@ -23,7 +24,15 @@ from vllm.logger import init_logger
 
 from ..stats import UMBPStoreConnectorStats
 from .config import STATS_LOG_INTERVAL_S, L1Config
-from .messages import Advertisement, L1Job, L1StepMetadata, OwnerInfo, Segments
+from .index import node_endpoint
+from .messages import (
+    Advertisement,
+    L1Job,
+    L1StepMetadata,
+    OwnerInfo,
+    ResolveRequest,
+    Segments,
+)
 from .tags import TAG_BYTES, TagTable, tag_table_name
 
 if TYPE_CHECKING:
@@ -41,6 +50,8 @@ QPS_PER_TRANSFER = 4
 # Tags one landing buffer holds: the longest prefix a single job can read.
 MAX_ROWS_PER_JOB = 1 << 15
 POLL_S = 1e-4
+# A read resolves its keys again first; past this the lookup's rows are used.
+RESOLVE_TIMEOUT_S = 0.5
 HUGE_PAGE_BYTES = 2 << 20
 
 
@@ -333,8 +344,10 @@ class L1Transfer:
         self._stats = UMBPStoreConnectorStats()
         self._block_bytes: list[int] = []
         self._warned_at = 0.0
-        # I/O thread only: read latencies since the last log line.
+        # I/O thread only: read latencies since the last log line, and the
+        # client that resolves a job's keys again before it is read.
         self._timing = _Timing()
+        self._resolver: Any = None
 
     def register(self, kv_caches: dict[str, torch.Tensor]) -> None:
         storages = {
@@ -520,7 +533,14 @@ class L1Transfer:
             stats, self._stats = self._stats, UMBPStoreConnectorStats()
         return stats
 
-    def _report(self, job: L1Job, valid: int, num_rows: int | None = None) -> None:
+    def _report(
+        self,
+        job: L1Job,
+        valid: int,
+        num_rows: int | None = None,
+        read: L1Job | None = None,
+    ) -> None:
+        """`job` as planned; `read` as resolved again and read, if it was."""
         count = len(job.blocks)
         with self._lock:
             self._finished.add(job.request_id)
@@ -534,7 +554,7 @@ class L1Transfer:
             )
             if num_rows is None:
                 return
-            pool = [row >= num_rows for _, row, _ in job.blocks]
+            pool = [row >= num_rows for _, row, _ in (read or job).blocks]
             if any(pool):
                 kept = sum(pool[:valid])
                 self._stats.record(
@@ -663,6 +683,29 @@ class L1Transfer:
             return []
         return self._landing[: len(rows)].tolist()
 
+    def _current(self, job: L1Job) -> L1Job:
+        """The job with the rows and versions its keys resolve to now, cut
+        where the owner no longer has them; as planned if the owner does not
+        answer in time or restarted."""
+        endpoint = node_endpoint(job.node_id)
+        if not job.keys or endpoint is None:
+            return job
+        if self._resolver is None:
+            from .reader import _ResolveClient
+
+            self._resolver = _ResolveClient(RESOLVE_TIMEOUT_S)
+        reply = self._resolver.call(endpoint, ResolveRequest(list(job.keys)))
+        if reply is None or reply.incarnation != job.incarnation:
+            return job
+        return dataclasses.replace(
+            job,
+            blocks=tuple(
+                (group, row, target)
+                for (group, _, target), row in zip(job.blocks, reply.rows)
+            ),
+            versions=tuple(reply.versions[: len(job.blocks)]),
+        )
+
     def _still_tagged(
         self, job: L1Job, session: _Session
     ) -> tuple[tuple[int, int, int], ...]:
@@ -712,19 +755,21 @@ class L1Transfer:
             job, owner, fence, submitted = item
             valid = 0
             num_rows = None
+            current = None
             try:
                 while not fence.query():
                     time.sleep(POLL_S)
                 started = time.monotonic()
                 session = self._session(job, owner)
                 num_rows = session.num_rows
-                blocks = self._still_tagged(job, session)
+                current = self._current(job)
+                blocks = self._still_tagged(current, session)
                 reads = self._reads(blocks, session) if blocks else []
                 if reads is None:
                     self._warn("UMBP L1 owner %s has no host pool", job.node_id)
                 elif not reads or self._read(self._kv_memory, reads):
                     tags = self._read_tags(blocks, session) if blocks else []
-                    while valid < len(tags) and tags[valid] == job.versions[valid]:
+                    while valid < len(tags) and tags[valid] == current.versions[valid]:
                         valid += 1
                     if valid < len(job.blocks):
                         self._warn(
@@ -750,7 +795,7 @@ class L1Transfer:
                 logger.warning(
                     "UMBP L1 read failed request=%s", job.request_id, exc_info=True
                 )
-            self._report(job, valid, num_rows)
+            self._report(job, valid, num_rows, current)
             line = self._timing.take()
             if line:
                 logger.info("UMBP L1 reads (rank %d): %s", self._tp_rank, line)
